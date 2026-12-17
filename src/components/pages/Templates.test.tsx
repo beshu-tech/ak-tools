@@ -525,6 +525,105 @@ describe("Templates page", () => {
       expect(screen.getByText("editor route")).toBeInTheDocument();
     });
   });
+
+  describe("export & import", () => {
+    const fileInput = () => document.getElementById("import-templates") as HTMLInputElement;
+
+    const jsonFile = (data: unknown, name = "templates.json") =>
+      new File([JSON.stringify(data)], name, { type: "application/json" });
+
+    it("exports all templates and a single template as JSON", async () => {
+      seedTemplates([tpl("1", "Alpha", activeKey, "first"), tpl("2", "Beta", expiredKey)]);
+      const blobs: Blob[] = [];
+      const downloads: string[] = [];
+      URL.createObjectURL = vi.fn((blob: Blob) => {
+        blobs.push(blob);
+        return "blob:tpl";
+      });
+      URL.revokeObjectURL = vi.fn();
+      const clickSpy = vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(function (
+        this: HTMLAnchorElement,
+      ) {
+        downloads.push(this.download);
+      });
+
+      const { user } = renderTemplates();
+      await user.click(screen.getByRole("button", { name: "Export all templates to JSON" }));
+      expect(
+        await screen.findByText("Exported 2 templates to ak-templates.json"),
+      ).toBeInTheDocument();
+
+      await user.click(screen.getByRole("button", { name: "Export template Alpha" }));
+      expect(await screen.findByText("Exported template Alpha")).toBeInTheDocument();
+
+      expect(downloads).toEqual(["ak-templates.json", "Alpha.ak-template.json"]);
+      const allBundle = JSON.parse(await blobs[0].text());
+      expect(allBundle.templates).toHaveLength(2);
+      const singleBundle = JSON.parse(await blobs[1].text());
+      expect(singleBundle.templates).toEqual([
+        { name: "Alpha", description: "first", activationKey: activeKey },
+      ]);
+      clickSpy.mockRestore();
+    });
+
+    it("imports new templates from a JSON file", async () => {
+      seedTemplates([tpl("1", "Alpha", activeKey)]);
+      const { user } = renderTemplates();
+
+      const file = jsonFile({
+        version: 1,
+        templates: [
+          { name: "Beta", description: "imported", activationKey: expiredKey },
+          { name: "Gamma", activationKey: noExpiryKey },
+        ],
+      });
+      await user.upload(fileInput(), file);
+
+      expect(await screen.findByText("Imported 2 templates")).toBeInTheDocument();
+      expect(screen.getByText("Beta")).toBeInTheDocument();
+      expect(screen.getByText("Gamma")).toBeInTheDocument();
+      expect(stored()).toHaveLength(3);
+    });
+
+    it("asks before overwriting conflicting template names on import", async () => {
+      seedTemplates([tpl("1", "Alpha", activeKey, "original")]);
+      const { user } = renderTemplates();
+
+      const file = jsonFile({
+        version: 1,
+        templates: [{ name: "Alpha", description: "updated", activationKey: expiredKey }],
+      });
+
+      // Decline first
+      await user.upload(fileInput(), file);
+      const prompt = await screen.findByText(/Overwrite existing template \(Alpha\)\?/);
+      await user.click(within(prompt.parentElement!).getByRole("button", { name: "Cancel" }));
+      expect(stored()[0].description).toBe("original");
+
+      // Confirm second
+      await user.upload(fileInput(), file);
+      await screen.findByText(/Overwrite existing template \(Alpha\)\?/);
+      await user.click(screen.getByRole("button", { name: "Confirm" }));
+      expect(await screen.findByText("Imported template Alpha")).toBeInTheDocument();
+      expect(stored()).toHaveLength(1);
+      expect(stored()[0]).toMatchObject({
+        id: "1",
+        description: "updated",
+        activationKey: expiredKey,
+      });
+    });
+
+    it("shows an error toast for invalid JSON files and changes nothing", async () => {
+      seedTemplates([tpl("1", "Alpha", activeKey)]);
+      const { user } = renderTemplates();
+      await user.upload(
+        fileInput(),
+        new File(["not json"], "bad.json", { type: "application/json" }),
+      );
+      expect(await screen.findByText(/Invalid JSON file/)).toBeInTheDocument();
+      expect(stored()).toHaveLength(1);
+    });
+  });
 });
 
 describe("Templates page accessibility", () => {
@@ -538,6 +637,7 @@ describe("Templates page accessibility", () => {
       for (const name of ["Alpha", "Beta"]) {
         expect(openInEditor(name)).toBeInTheDocument();
         expect(copy(name)).toBeInTheDocument();
+        expect(screen.getByRole("button", { name: `Export template ${name}` })).toBeInTheDocument();
         expect(edit(name)).toBeInTheDocument();
       }
     });

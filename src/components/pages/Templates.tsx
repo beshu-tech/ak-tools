@@ -16,6 +16,8 @@ import {
   ExternalLink,
   FileText,
   Info,
+  Download,
+  Upload,
 } from "lucide-react";
 import { useTemplates, AkTemplate } from "../../hooks/use-templates";
 import { useKeyPairs } from "../../hooks/use-key-pairs";
@@ -35,6 +37,11 @@ import {
   validateTemplateFields,
   type TemplateDraftFields,
 } from "../../utils/templateBuilder";
+import {
+  exportTemplateToJson,
+  exportTemplatesToJson,
+  importTemplatesFromJson,
+} from "../../utils/file-utils";
 import { TemplateBuilder, UNSIGNED_KEY_VALUE } from "../templates/TemplateBuilder";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "../ui/tooltip";
 
@@ -58,7 +65,7 @@ const Templates = () => {
   const navigate = useNavigate();
   const { templates, addTemplate, updateTemplate, deleteTemplate } = useTemplates();
   const { keyPairs, getKeyPairById } = useKeyPairs();
-  const { success, error: showError } = useToast();
+  const { success, error: showError, confirm } = useToast();
 
   const {
     isAddingNew,
@@ -90,6 +97,7 @@ const Templates = () => {
 
   // Focus targets. A handler asks for a focus move; it runs after the next render,
   // when the target exists (or is enabled again).
+  const importInputRef = useRef<HTMLInputElement>(null);
   const newButtonRef = useRef<HTMLButtonElement>(null);
   const addFormRef = useRef<HTMLDivElement>(null);
   const titleRefs = useRef(new Map<string, HTMLHeadingElement>());
@@ -301,6 +309,68 @@ const Templates = () => {
     setTimeout(() => setCopiedId(null), 2000);
   };
 
+  const handleExportAll = () => {
+    try {
+      exportTemplatesToJson(templates);
+      success(
+        `Exported ${templates.length} template${templates.length === 1 ? "" : "s"} to ak-templates.json`,
+      );
+    } catch (err) {
+      showError(err instanceof Error ? err.message : "Error exporting templates");
+    }
+  };
+
+  const handleExportOne = (template: AkTemplate) => {
+    try {
+      exportTemplateToJson(template);
+      success(`Exported template ${template.name}`);
+    } catch (err) {
+      showError(err instanceof Error ? err.message : "Error exporting template");
+    }
+  };
+
+  const handleImport = async (event: React.ChangeEvent<HTMLInputElement>) => {
+    const file = event.target.files?.[0];
+    if (!file) return;
+
+    try {
+      const imported = await importTemplatesFromJson(file);
+      const existingByName = new Map(templates.map((t) => [t.name.toLowerCase(), t]));
+      const conflicts = imported.filter((item) => existingByName.has(item.name.toLowerCase()));
+
+      if (conflicts.length > 0) {
+        const names = conflicts.map((c) => c.name).join(", ");
+        const confirmed = await confirm(
+          `Overwrite ${conflicts.length === 1 ? "existing template" : "existing templates"} (${names})?`,
+        );
+        if (!confirmed) {
+          event.target.value = "";
+          return;
+        }
+      }
+
+      for (const item of imported) {
+        const match = existingByName.get(item.name.toLowerCase());
+        if (match) {
+          updateTemplate(match.id, item);
+        } else {
+          const created = addTemplate(item);
+          existingByName.set(created.name.toLowerCase(), created);
+        }
+      }
+
+      success(
+        imported.length === 1
+          ? `Imported template ${imported[0].name}`
+          : `Imported ${imported.length} templates`,
+      );
+    } catch (err) {
+      showError(err instanceof Error ? err.message : "Error importing templates");
+    }
+
+    event.target.value = "";
+  };
+
   const getTemplateMetadata = (activationKey: string) => {
     const metadata = getJwtMetadata(activationKey);
     if (!metadata) return { algorithm: "Invalid", expiryText: "", isExpired: false };
@@ -365,23 +435,72 @@ const Templates = () => {
           title="Templates"
           description="Reusable activation key configurations"
           actions={
-            <Button
-              ref={newButtonRef}
-              onClick={openNewTemplate}
-              disabled={isAddingNew}
-              className="gap-2"
-            >
-              <Plus className="h-4 w-4" aria-hidden="true" />
-              New Template
-            </Button>
+            <>
+              <input
+                ref={importInputRef}
+                type="file"
+                accept=".json,application/json"
+                onChange={handleImport}
+                className="hidden"
+                id="import-templates"
+                tabIndex={-1}
+                aria-label="Templates JSON file"
+              />
+              <Tooltip delayDuration={0}>
+                <TooltipTrigger asChild>
+                  <Button
+                    type="button"
+                    variant="outline"
+                    aria-label="Import templates from JSON"
+                    onClick={() => importInputRef.current?.click()}
+                  >
+                    <Upload className="h-4 w-4" aria-hidden="true" />
+                    Import
+                  </Button>
+                </TooltipTrigger>
+                <TooltipContent className="w-72">
+                  <p className="text-xs">
+                    Import one or more templates from an exported <code>.json</code> file.
+                  </p>
+                </TooltipContent>
+              </Tooltip>
+              <Tooltip delayDuration={0}>
+                <TooltipTrigger asChild>
+                  <Button
+                    type="button"
+                    variant="outline"
+                    aria-label="Export all templates to JSON"
+                    disabled={templates.length === 0}
+                    onClick={handleExportAll}
+                  >
+                    <Download className="h-4 w-4" aria-hidden="true" />
+                    Export
+                  </Button>
+                </TooltipTrigger>
+                <TooltipContent className="w-72">
+                  <p className="text-xs">
+                    Download all templates as <code>ak-templates.json</code> to back up or share.
+                  </p>
+                </TooltipContent>
+              </Tooltip>
+              <Button
+                ref={newButtonRef}
+                onClick={openNewTemplate}
+                disabled={isAddingNew}
+                className="gap-2"
+              >
+                <Plus className="h-4 w-4" aria-hidden="true" />
+                New Template
+              </Button>
+            </>
           }
         />
 
         <p className="-mt-4 mb-6 max-w-3xl text-sm leading-relaxed text-muted-foreground">
           Build reusable activation key templates from product name, edition, and custom claims, or
-          paste an existing JWT. Templates stay in your browser so you can open one in the Editor,
-          adjust claims or dates, and sign it with any ES512 or ML-DSA key. Keep templates expired
-          so a saved draft cannot be distributed as an active licence by mistake.
+          paste an existing JWT. Templates stay in your browser and can be imported or exported as
+          JSON to share across devices. Keep templates expired so a saved draft cannot be
+          distributed as an active licence by mistake.
         </p>
 
         {/* Add New Template Form */}
@@ -748,6 +867,21 @@ const Templates = () => {
                                 </Button>
                               </TooltipTrigger>
                               <TooltipContent>Copy to Clipboard</TooltipContent>
+                            </Tooltip>
+
+                            <Tooltip>
+                              <TooltipTrigger asChild>
+                                <Button
+                                  variant="ghost"
+                                  size="icon"
+                                  className="h-8 w-8"
+                                  aria-label={`Export template ${template.name}`}
+                                  onClick={() => handleExportOne(template)}
+                                >
+                                  <Download className="h-4 w-4" aria-hidden="true" />
+                                </Button>
+                              </TooltipTrigger>
+                              <TooltipContent>Export as JSON</TooltipContent>
                             </Tooltip>
 
                             <Tooltip>
