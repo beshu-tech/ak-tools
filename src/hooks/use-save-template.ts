@@ -1,5 +1,5 @@
 import { useCallback, useState } from "react";
-import type { Algorithm, KeyPair } from "../types/activationKey";
+import { isVerifyOnlyKeyPair, type Algorithm, type KeyPair } from "../types/activationKey";
 import { signJWT, toEpochSeconds } from "../utils/activationKey";
 import { useToast } from "./use-toast";
 import type { AkTemplate } from "./use-templates";
@@ -45,11 +45,14 @@ export function useSaveTemplate({
   const [showExpiryWarning, setShowExpiryWarning] = useState(false);
   const [saveAsExpired, setSaveAsExpired] = useState(false);
 
+  const selectedKey = getKeyPairById(selectedKeyId);
+  const canReSignAsExpired = Boolean(selectedKey && !isVerifyOnlyKeyPair(selectedKey));
+
   // Handle opening save template popover
   const openDialog = useCallback(() => {
     const notExpired = !isJwtExpired();
     setShowExpiryWarning(notExpired);
-    setSaveAsExpired(notExpired); // Default to save as expired if not already expired
+    setSaveAsExpired(notExpired && canReSignAsExpired);
     setOpen(true);
 
     // Pre-fill with source template info if loaded from a template
@@ -64,7 +67,7 @@ export function useSaveTemplate({
 
     setName("");
     setDescription("");
-  }, [isJwtExpired, sourceTemplateId, getTemplateById]);
+  }, [isJwtExpired, canReSignAsExpired, sourceTemplateId, getTemplateById]);
 
   // Find existing template by name
   const findTemplateByName = useCallback(
@@ -82,8 +85,8 @@ export function useSaveTemplate({
 
     // Need to sign a new AK with expiry 24h before now
     const selectedKey = getKeyPairById(selectedKeyId);
-    if (!selectedKey) {
-      showError("No signing key selected");
+    if (!selectedKey || isVerifyOnlyKeyPair(selectedKey)) {
+      showError("A signing key with a private key is required to save as expired");
       return null;
     }
 
@@ -216,6 +219,7 @@ export function useSaveTemplate({
     showExpiryWarning,
     saveAsExpired,
     setSaveAsExpired,
+    canReSignAsExpired,
     isUpdate,
     openDialog,
     save,

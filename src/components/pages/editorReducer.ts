@@ -4,6 +4,7 @@ import { Algorithm, ValidationResult } from "../../types/activationKey";
 export interface EditorState {
   inputValue: string;
   jwt: string;
+  isDraft: boolean;
   editorValue: string;
   algorithm: Algorithm;
   selectedKeyId: string;
@@ -14,6 +15,13 @@ export interface EditorState {
 // Action types for the reducer
 export type EditorAction =
   | { type: "SET_INPUT"; payload: string }
+  | {
+      type: "START_FRESH";
+      payload: {
+        editorValue: string;
+        algorithm?: Algorithm;
+      };
+    }
   | {
       type: "SET_JWT";
       payload: {
@@ -33,6 +41,7 @@ export type EditorAction =
 export const initialState: EditorState = {
   inputValue: "",
   jwt: "",
+  isDraft: false,
   editorValue: "{}",
   algorithm: "ES512",
   selectedKeyId: "",
@@ -44,10 +53,22 @@ export function editorReducer(state: EditorState, action: EditorAction): EditorS
   switch (action.type) {
     case "SET_INPUT":
       return { ...state, inputValue: action.payload };
+    case "START_FRESH":
+      return {
+        ...state,
+        inputValue: "",
+        jwt: "",
+        isDraft: true,
+        editorValue: action.payload.editorValue,
+        algorithm: action.payload.algorithm ?? state.algorithm,
+        validation: null,
+        showCopied: false,
+      };
     case "SET_JWT":
       return {
         ...state,
         jwt: action.payload.jwt,
+        isDraft: false,
         editorValue: action.payload.editorValue,
         algorithm: action.payload.algorithm ?? state.algorithm,
       };

@@ -3,14 +3,19 @@ import { afterEach, beforeAll, describe, expect, it, vi } from "vite-plus/test";
 import type { KeyPair } from "../types/activationKey";
 import { fakeToken, makeKeyPair, SEC1_PRIVATE_KEY, signToken } from "../test/fixtures";
 import {
-  getPayloadJson,
+  computePublicKeyFingerprint,
   extractPublicKeyFromPrivate,
+  findMatchingKeyPair,
   formatRelativeTime,
   generateEC512KeyPair,
+  generateKeyPair,
+  getJwtHeader,
   getJwtMetadata,
+  getPayloadJson,
   signJWT,
   validateActivationKeyFormat,
   validateJWTSignature,
+  verifyKeyPairMatch,
 } from "./activationKey";
 
 let keyPair: KeyPair;
@@ -298,5 +303,47 @@ describe("extractPublicKeyFromPrivate", () => {
   it("throws on garbage", async () => {
     vi.spyOn(console, "error").mockImplementation(() => {});
     await expect(extractPublicKeyFromPrivate("nope")).rejects.toThrow();
+  });
+});
+
+describe("verifyKeyPairMatch, computePublicKeyFingerprint, findMatchingKeyPair & getJwtHeader", () => {
+  it("verifies matching and mismatched ES512 and ML-DSA key pairs", async () => {
+    const pq1 = await generateKeyPair("ML-DSA-65");
+    const pq2 = await generateKeyPair("ML-DSA-65");
+
+    expect(await verifyKeyPairMatch(keyPair.publicKey, keyPair.privateKey)).toBe(true);
+    expect(await verifyKeyPairMatch(keyPair.publicKey, otherKeyPair.privateKey)).toBe(false);
+    expect(await verifyKeyPairMatch(pq1.publicKey, pq1.privateKey)).toBe(true);
+    expect(await verifyKeyPairMatch(pq1.publicKey, pq2.privateKey)).toBe(false);
+    expect(await verifyKeyPairMatch(keyPair.publicKey, pq1.privateKey)).toBe(false);
+  });
+
+  it("computes deterministic SHA-256 fingerprints for SPKI public keys", async () => {
+    const fp1 = await computePublicKeyFingerprint(keyPair.publicKey);
+    const fp2 = await computePublicKeyFingerprint(otherKeyPair.publicKey);
+    expect(fp1).toMatch(/^SHA256:[0-9A-F]{2}(?::[0-9A-F]{2}){7}$/);
+    expect(fp1).toBe(await computePublicKeyFingerprint(keyPair.publicKey));
+    expect(fp1).not.toBe(fp2);
+    expect(await computePublicKeyFingerprint("")).toBeNull();
+  });
+
+  it("auto-matches a JWT across multiple keys including verify-only and ML-DSA keys", async () => {
+    const pq = await generateKeyPair("ML-DSA-65");
+    const pqVerifyOnly = { ...pq, id: "pq-pub", name: "PQ Public", privateKey: "" };
+    const token = await signJWT({ sub: "x" }, "ML-DSA-65", pq, new Date(Date.now() + 60_000));
+    expect(getJwtHeader(token)).toEqual({ alg: "ML-DSA-65" });
+
+    const match = await findMatchingKeyPair(token, [keyPair, otherKeyPair, pqVerifyOnly]);
+    expect(match?.keyPair.id).toBe("pq-pub");
+    expect(match?.result.isValid).toBe(true);
+
+    // Expired token with a valid signature still matches its signing key
+    const expired = await signJWT({ sub: "x" }, "ML-DSA-65", pq, new Date(Date.now() - 60_000));
+    const expiredMatch = await findMatchingKeyPair(expired, [keyPair, pqVerifyOnly]);
+    expect(expiredMatch?.keyPair.id).toBe("pq-pub");
+    expect(expiredMatch?.result.errors?.expired).toBe(true);
+
+    // Unknown signer returns null
+    expect(await findMatchingKeyPair(token, [keyPair, otherKeyPair])).toBeNull();
   });
 });

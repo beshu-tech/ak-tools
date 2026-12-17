@@ -73,8 +73,9 @@ export function SaveTemplatePopover({ saveTemplate: s, disabledReason }: SaveTem
                     type="checkbox"
                     id="save-as-expired"
                     checked={s.saveAsExpired}
+                    disabled={!s.canReSignAsExpired}
                     onChange={(e) => s.setSaveAsExpired(e.target.checked)}
-                    className="h-4 w-4 rounded-sm border-yellow-600 text-yellow-600 focus:ring-yellow-500"
+                    className="h-4 w-4 rounded-sm border-yellow-600 text-yellow-600 focus:ring-yellow-500 disabled:opacity-50"
                   />
                   <label
                     htmlFor="save-as-expired"
@@ -83,6 +84,12 @@ export function SaveTemplatePopover({ saveTemplate: s, disabledReason }: SaveTem
                     Save as expired (set expiry to 24h ago)
                   </label>
                 </div>
+                {!s.canReSignAsExpired && (
+                  <p className="pl-6 text-xs text-yellow-800 dark:text-yellow-200">
+                    The selected key cannot sign (no private key). Select a signing key to re-sign
+                    as expired, or save the token as-is.
+                  </p>
+                )}
               </div>
             )}
 

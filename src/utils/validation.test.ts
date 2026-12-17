@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vite-plus/test";
-import { SEC1_PRIVATE_KEY } from "../test/fixtures";
+import { makeKeyPair, SEC1_PRIVATE_KEY } from "../test/fixtures";
+import { generateKeyPair } from "./activationKey";
 import {
   getFirstError,
   hasValidationErrors,
@@ -68,6 +69,21 @@ describe("validateKeyPair", () => {
     expect(getFirstError(validateKeyPair({ name: "ok" }))).toBe("Public key is required");
     expect(getFirstError(validateKeyPair({ name: "ok", publicKey: PUB }))).toBe(
       "Private key is required",
+    );
+  });
+
+  it("accepts a valid ML-DSA key pair and rejects mismatched algorithms", async () => {
+    const pq = await generateKeyPair("ML-DSA-65");
+    const es = await makeKeyPair("ES");
+    expect(validateKeyPair(pq)).toEqual({});
+
+    const mismatch = validateKeyPair({
+      name: "Mixed",
+      publicKey: es.publicKey,
+      privateKey: pq.privateKey,
+    });
+    expect(mismatch.privateKey).toMatch(
+      /Algorithm mismatch: public key is ES512, private key is ML-DSA-65/,
     );
   });
 });

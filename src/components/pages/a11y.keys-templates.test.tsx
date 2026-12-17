@@ -126,12 +126,31 @@ describe("Keys page structure", () => {
     expect(violations()).toEqual([]);
   });
 
+  it("algorithms guide open", async () => {
+    const { user } = keysPage();
+    await user.click(
+      screen.getByRole("button", { name: /Supported algorithms, PEM formats & storage/ }),
+    );
+    expect(violations()).toEqual([]);
+  });
+
   it("card expanded with key material hidden, then shown", async () => {
     seedKeyPairs([alice, bob]);
     const { user } = keysPage();
     await user.click(screen.getByRole("button", { name: "Alice key" }));
     expect(violations()).toEqual([]);
     await user.click(screen.getByRole("button", { name: "Show private key" }));
+    expect(violations()).toEqual([]);
+  });
+
+  it("verify-only key card and verify-only create form", async () => {
+    const pubOnly = { ...alice, id: "pub-only", name: "Support Public", privateKey: "" };
+    seedKeyPairs([pubOnly]);
+    const { user } = keysPage();
+    await user.click(screen.getByRole("button", { name: "Support Public" }));
+    expect(violations()).toEqual([]);
+    await user.click(screen.getByRole("button", { name: /New key pair/ }));
+    await user.click(screen.getByLabelText(/Verify-only/i));
     expect(violations()).toEqual([]);
   });
 
@@ -177,9 +196,18 @@ describe("Templates page structure", () => {
     expect(violations()).toEqual([]);
   });
 
+  it("new form with template builder, org details, and custom claim", async () => {
+    const { user } = templatesPage();
+    await user.click(screen.getByRole("button", { name: /New Template/ }));
+    await user.click(screen.getByRole("button", { name: /Issuer, licensor/ }));
+    await user.click(screen.getByRole("button", { name: /Add claim/ }));
+    expect(violations()).toEqual([]);
+  });
+
   it("new form with an invalid activation key", async () => {
     const { user } = templatesPage();
     await user.click(screen.getByRole("button", { name: /New Template/ }));
+    await user.click(screen.getByRole("button", { name: "Paste JWT" }));
     await user.type(screen.getByLabelText("Name"), "X");
     await user.click(screen.getByLabelText("Activation Key"));
     await user.paste("only.two");
@@ -188,12 +216,14 @@ describe("Templates page structure", () => {
     expect(violations()).toEqual([]);
   });
 
-  it("editing a template", async () => {
+  it("editing a template (raw JWT and claims builder)", async () => {
     seedTemplates([
       { id: "1", name: "Alpha", description: "first", activationKey: activeKey, createdAt: "" },
     ]);
     const { user } = templatesPage();
     await user.click(screen.getByRole("button", { name: "Edit template Alpha" }));
+    expect(violations()).toEqual([]);
+    await user.click(screen.getByRole("button", { name: "Edit claims" }));
     expect(violations()).toEqual([]);
   });
 });

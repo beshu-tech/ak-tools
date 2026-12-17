@@ -1,8 +1,13 @@
 import { describe, expect, it } from "vite-plus/test";
 import { fakeToken } from "../test/fixtures";
 import {
+  applyExpiryPreset,
   canGenerate,
   claimDate,
+  getClaim,
+  regenerateJti,
+  setClaim,
+  updatePayloadField,
   deriveDraft,
   parsePayload,
   samePayload,
@@ -80,9 +85,124 @@ describe("signingStatus / canGenerate", () => {
     [{ draft: edited, hasSigningKey: true, signatureMismatch: true }, "edited", true],
     [{ draft: clean, hasSigningKey: true, signatureMismatch: true }, "key-mismatch", true],
     [{ draft: clean, hasSigningKey: true, signatureMismatch: false }, "up-to-date", false],
+    [
+      { draft: clean, hasSigningKey: true, isVerifyOnlyKey: true, signatureMismatch: false },
+      "verify-only-key",
+      false,
+    ],
+    [
+      { draft: edited, hasSigningKey: true, isVerifyOnlyKey: true, signatureMismatch: true },
+      "verify-only-key",
+      false,
+    ],
+    [
+      {
+        draft: edited,
+        hasSigningKey: true,
+        isVerifyOnlyKey: true,
+        signatureMismatch: false,
+        hasToken: false,
+      },
+      "verify-only-key",
+      false,
+    ],
+    [
+      {
+        draft: { payload: null, hasEdits: true },
+        hasSigningKey: true,
+        isVerifyOnlyKey: true,
+        signatureMismatch: false,
+      },
+      "invalid-json",
+      false,
+    ],
   ] as const;
   it.each(cases)("%j -> %s", (input, status, generate) => {
     expect(signingStatus(input)).toBe(status);
     expect(canGenerate(status)).toBe(generate);
+  });
+});
+
+describe("updatePayloadField / setClaim / getClaim", () => {
+  const json = JSON.stringify({
+    a: 1,
+    license: { edition: "pro", seats: 5 },
+    extra: [1, { x: 2 }],
+  });
+
+  it("changes only what the updater touches and returns pretty JSON", () => {
+    const next = updatePayloadField(json, (d) => setClaim(d, ["license", "edition"], "ent"))!;
+    expect(next).toContain('\n  "a": 1');
+    expect(JSON.parse(next)).toEqual({
+      a: 1,
+      license: { edition: "ent", seats: 5 },
+      extra: [1, { x: 2 }],
+    });
+  });
+
+  it("makes missing parents and replaces non-object parents", () => {
+    const d: Record<string, unknown> = { licensee: "oops" };
+    setClaim(d, ["licensee", "name"], "N");
+    setClaim(d, ["license", "isTrial"], true);
+    expect(d).toEqual({ licensee: { name: "N" }, license: { isTrial: true } });
+  });
+
+  it("removes a claim on undefined, and the parent it leaves empty", () => {
+    const d: Record<string, unknown> = { licensee: { name: "N" }, license: { a: 1, b: 2 } };
+    setClaim(d, ["licensee", "name"], undefined);
+    setClaim(d, ["license", "a"], undefined);
+    setClaim(d, ["missing", "x"], undefined);
+    expect(d).toEqual({ license: { b: 2 } });
+  });
+
+  it("reads nested claims", () => {
+    const p = JSON.parse(json);
+    expect(getClaim(p, ["license", "edition"])).toBe("pro");
+    expect(getClaim(p, ["a", "b"])).toBeUndefined();
+    expect(getClaim(p, ["nope"])).toBeUndefined();
+  });
+
+  it("returns null for text that is not a JSON object", () => {
+    expect(updatePayloadField("[1]", () => {})).toBeNull();
+    expect(updatePayloadField("{", () => {})).toBeNull();
+  });
+});
+
+describe("regenerateJti", () => {
+  it("uses the product slug and keeps other claims", () => {
+    const next = JSON.parse(regenerateJti('{"aud":"Read Only REST!","jti":"old","x":1}')!);
+    expect(next.jti).toMatch(/^read_only_rest_lic_[0-9a-f-]{36}$/);
+    expect(next.x).toBe(1);
+  });
+
+  it("falls back to lic_<uuid> without a string aud, and is new each time", () => {
+    const a = JSON.parse(regenerateJti('{"aud":["a","b"]}')!).jti;
+    const b = JSON.parse(regenerateJti("{}")!).jti;
+    expect(a).toMatch(/^lic_[0-9a-f-]{36}$/);
+    expect(b).toMatch(/^lic_[0-9a-f-]{36}$/);
+    expect(a).not.toBe(b);
+  });
+
+  it("returns null for invalid JSON", () => {
+    expect(regenerateJti("{")).toBeNull();
+  });
+});
+
+describe("applyExpiryPreset", () => {
+  const now = new Date(Date.UTC(2026, 0, 1, 12));
+  const nowSeconds = Math.floor(now.getTime() / 1000);
+
+  it("sets exp to now + days and fills a missing iat", () => {
+    const next = JSON.parse(applyExpiryPreset('{"sub":"x"}', 30, now)!);
+    expect(next).toEqual({ sub: "x", iat: nowSeconds, exp: nowSeconds + 30 * 86400 });
+  });
+
+  it("keeps an existing iat", () => {
+    const next = JSON.parse(applyExpiryPreset('{"iat":5,"exp":6}', 365, now)!);
+    expect(next).toEqual({ iat: 5, exp: nowSeconds + 365 * 86400 });
+  });
+
+  it("returns null for invalid JSON", () => {
+    expect(applyExpiryPreset("nope", 30, now)).toBeNull();
   });
 });

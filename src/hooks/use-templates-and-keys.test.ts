@@ -15,14 +15,22 @@ describe("useTemplates", () => {
     expect(JSON.parse(localStorage.getItem("akTemplates")!)).toHaveLength(1);
   });
 
-  it("does not re-seed after the user deleted everything? (documents current behaviour)", async () => {
+  it("stays empty after deleting everything and can restore the default example", async () => {
     const { result } = renderHook(() => useTemplates());
     await waitFor(() => expect(result.current.templates).toHaveLength(1));
     act(() => result.current.deleteTemplate("default-anaphora-free"));
     expect(result.current.templates).toHaveLength(0);
-    // storage now holds [] → next load re-seeds the default
+
+    // storage holds [] → next load respects the empty list instead of re-seeding
     const again = renderHook(() => useTemplates());
-    await waitFor(() => expect(again.result.current.templates).toHaveLength(1));
+    await waitFor(() => expect(again.result.current.isLoading).toBe(false));
+    expect(again.result.current.templates).toHaveLength(0);
+
+    act(() => {
+      again.result.current.restoreDefaultTemplate();
+    });
+    expect(again.result.current.templates).toHaveLength(1);
+    expect(again.result.current.templates[0].name).toBe("Anaphora Free Edition");
   });
 
   it("add / update / get / delete round trip under the akTemplates key", async () => {

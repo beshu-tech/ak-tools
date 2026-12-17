@@ -1,6 +1,15 @@
 import JSZip from "jszip";
 import { afterEach, describe, expect, it, vi } from "vite-plus/test";
-import { exportKeyPairToZip, importKeyPairFromZip } from "./file-utils";
+import { fakeToken } from "../test/fixtures";
+import {
+  exportAllKeyPairsToZip,
+  exportKeyPairToZip,
+  exportTemplatesToJson,
+  exportTemplateToJson,
+  importKeyBundleFromZip,
+  importKeyPairFromZip,
+  importTemplatesFromJson,
+} from "./file-utils";
 
 const pair = { name: "my-key", publicKey: "  PUBLIC\n", privateKey: "\nPRIVATE  " };
 
@@ -76,5 +85,150 @@ describe("importKeyPairFromZip", () => {
     await exportKeyPairToZip({ name: "rt", publicKey: "A", privateKey: "B" });
     const back = await importKeyPairFromZip(new File([captured!], "rt.zip"));
     expect(back).toEqual({ name: "rt", publicKey: "A", privateKey: "B" });
+  });
+
+  it("exports and re-imports a multi-key bundle including verify-only keys", async () => {
+    let captured: Blob | undefined;
+    let download = "";
+    Object.assign(window.URL, {
+      createObjectURL: (b: Blob) => ((captured = b), "blob:keys"),
+      revokeObjectURL: () => {},
+    });
+    vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(function (
+      this: HTMLAnchorElement,
+    ) {
+      download = this.download;
+    });
+
+    await exportAllKeyPairsToZip([
+      { name: "Prod PQ", publicKey: "PUB1", privateKey: "PRIV1" },
+      { name: "Support Verify", publicKey: "PUB2", privateKey: "" },
+    ]);
+    expect(download).toBe("ak-keys.zip");
+
+    const imported = await importKeyBundleFromZip(new File([captured!], "ak-keys.zip"));
+    expect(imported).toEqual([
+      { name: "Prod-PQ", publicKey: "PUB1", privateKey: "PRIV1" },
+      { name: "Support-Verify", publicKey: "PUB2", privateKey: "" },
+    ]);
+  });
+});
+
+describe("template JSON export / import", () => {
+  const validJwt = fakeToken({ alg: "ML-DSA-65", typ: "JWT" }, { aud: "Anaphora", sub: "1" });
+  const otherJwt = fakeToken({ alg: "ES512", typ: "JWT" }, { aud: "ReadonlyREST", sub: "2" });
+
+  afterEach(() => vi.restoreAllMocks());
+
+  const captureDownload = () => {
+    let captured: Blob | undefined;
+    let filename = "";
+    Object.assign(window.URL, {
+      createObjectURL: vi.fn((b: Blob) => ((captured = b), "blob:tpl")),
+      revokeObjectURL: vi.fn(),
+    });
+    vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(function (
+      this: HTMLAnchorElement,
+    ) {
+      filename = this.download;
+    });
+    return { getBlob: () => captured!, getFilename: () => filename };
+  };
+
+  it("exports a single template and round-trips through importTemplatesFromJson", async () => {
+    const dl = captureDownload();
+    exportTemplateToJson({
+      name: "  ROR Enterprise  ",
+      description: "  Main template  ",
+      activationKey: ` ${validJwt}\n`,
+    });
+
+    expect(dl.getFilename()).toBe("ROR-Enterprise.ak-template.json");
+    const parsed = JSON.parse(await dl.getBlob().text());
+    expect(parsed.version).toBe(1);
+    expect(parsed.templates).toEqual([
+      { name: "ROR Enterprise", description: "Main template", activationKey: validJwt },
+    ]);
+
+    const back = await importTemplatesFromJson(new File([dl.getBlob()], dl.getFilename()));
+    expect(back).toEqual(parsed.templates);
+  });
+
+  it("exports multiple templates as ak-templates.json", async () => {
+    const dl = captureDownload();
+    exportTemplatesToJson([
+      { name: "One", activationKey: validJwt },
+      { name: "Two", description: "desc", activationKey: otherJwt },
+    ]);
+    expect(dl.getFilename()).toBe("ak-templates.json");
+    const back = await importTemplatesFromJson(new File([dl.getBlob()], dl.getFilename()));
+    expect(back).toEqual([
+      { name: "One", activationKey: validJwt },
+      { name: "Two", description: "desc", activationKey: otherJwt },
+    ]);
+  });
+
+  it("accepts a plain array or single template JSON object", async () => {
+    const arrFile = new File(
+      [JSON.stringify([{ name: "Arr", activationKey: validJwt }])],
+      "a.json",
+    );
+    expect(await importTemplatesFromJson(arrFile)).toEqual([
+      { name: "Arr", activationKey: validJwt },
+    ]);
+
+    const objFile = new File([JSON.stringify({ name: "Obj", activationKey: validJwt })], "o.json");
+    expect(await importTemplatesFromJson(objFile)).toEqual([
+      { name: "Obj", activationKey: validJwt },
+    ]);
+  });
+
+  it("rejects malformed JSON, empty lists, missing names, and invalid activation keys", async () => {
+    await expect(importTemplatesFromJson(new File(["{not json"], "bad.json"))).rejects.toThrow(
+      /Invalid JSON file/,
+    );
+
+    await expect(
+      importTemplatesFromJson(new File([JSON.stringify({ templates: [] })], "empty.json")),
+    ).rejects.toThrow(/no templates/);
+
+    await expect(
+      importTemplatesFromJson(new File([JSON.stringify({ other: 1 })], "wrong.json")),
+    ).rejects.toThrow(/templates/);
+
+    await expect(
+      importTemplatesFromJson(
+        new File([JSON.stringify([{ name: "", activationKey: validJwt }])], "noname.json"),
+      ),
+    ).rejects.toThrow(/missing a valid "name"/);
+
+    await expect(
+      importTemplatesFromJson(
+        new File([JSON.stringify([{ name: "Bad", activationKey: "only.two" }])], "badjwt.json"),
+      ),
+    ).rejects.toThrow(/invalid activation key/i);
+
+    await expect(
+      importTemplatesFromJson(
+        new File(
+          [
+            JSON.stringify([
+              { name: "Dup", activationKey: validJwt },
+              { name: "dup", activationKey: otherJwt },
+            ]),
+          ],
+          "dup.json",
+        ),
+      ),
+    ).rejects.toThrow(/Duplicate template name/);
+  });
+
+  it("sanitizes '..' key names when exporting a multi-key ZIP bundle", async () => {
+    const dl = captureDownload();
+    await exportAllKeyPairsToZip([{ name: "..", publicKey: "PUB", privateKey: "" }]);
+    const zip = await JSZip.loadAsync(await dl.getBlob().arrayBuffer());
+    const paths = Object.keys(zip.files);
+    expect(paths).toContain("key/public_key.pem");
+    expect(paths.some((p) => p.includes(".."))).toBe(false);
   });
 });
