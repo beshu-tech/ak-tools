@@ -126,6 +126,14 @@ describe("Keys page structure", () => {
     expect(violations()).toEqual([]);
   });
 
+  it("algorithms guide open", async () => {
+    const { user } = keysPage();
+    await user.click(
+      screen.getByRole("button", { name: /Supported algorithms, PEM formats & storage/ }),
+    );
+    expect(violations()).toEqual([]);
+  });
+
   it("card expanded with key material hidden, then shown", async () => {
     seedKeyPairs([alice, bob]);
     const { user } = keysPage();

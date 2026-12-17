@@ -1,4 +1,5 @@
 import { useReducer, useEffect, useCallback, useId, useState, useRef, useMemo } from "react";
+import { Link } from "react-router-dom";
 import { Card, CardContent } from "../ui/card";
 import { Textarea } from "../ui/textarea";
 import { Label } from "../ui/label";
@@ -6,9 +7,21 @@ import Editor from "@monaco-editor/react";
 import "@/lib/monaco-local";
 import { Button } from "../ui/button";
 import { cn } from "@/lib/utils";
-import { X, Check, Pencil, AlertTriangle, Copy, FileText, Key } from "lucide-react";
-import { Algorithm, SUPPORTED_ALGORITHMS } from "../../types/activationKey";
 import {
+  X,
+  Check,
+  Pencil,
+  AlertTriangle,
+  Copy,
+  FileText,
+  Key,
+  Plus,
+  ChevronRight,
+} from "lucide-react";
+import { AlgorithmReferenceTable } from "../docs/AlgorithmReferenceTable";
+import { Algorithm, isSupportedAlgorithm } from "../../types/activationKey";
+import {
+  detectKeyPairAlgorithm,
   getJwtMetadata,
   getPayloadJson,
   signJWT,
@@ -17,6 +30,7 @@ import {
 import {
   canGenerate,
   claimDate,
+  createStarterPayload,
   deriveDraft,
   signingStatus,
   withClaimDate,
@@ -66,12 +80,27 @@ const ActivationKeyEditor = () => {
 
   // Template switcher state
   const [templateSwitcherOpen, setTemplateSwitcherOpen] = useState(false);
+  const [showGuide, setShowGuide] = useState(false);
 
-  const { inputValue, jwt, editorValue, algorithm, selectedKeyId, validation, showCopied } = state;
+  const {
+    inputValue,
+    jwt,
+    isDraft,
+    editorValue,
+    algorithm,
+    selectedKeyId,
+    validation,
+    showCopied,
+  } = state;
+  const hasWorkspace = Boolean(jwt) || isDraft;
+
+  const selectedKey = getKeyPairById(selectedKeyId);
+  const selectedKeyAlgorithm = detectKeyPairAlgorithm(selectedKey);
+  const signingAlgorithm: Algorithm = selectedKeyAlgorithm ?? algorithm;
 
   // The JSON in the editor is the source of truth; the key is only what was last signed.
   const draft = useMemo(() => deriveDraft(editorValue, jwt), [editorValue, jwt]);
-  const isDirty = draft.hasEdits;
+  const isDirty = Boolean(jwt) && draft.hasEdits;
 
   // Check if current JWT is expired
   const jwtMetadata = useMemo(() => (jwt ? getJwtMetadata(jwt) : null), [jwt]);
@@ -83,13 +112,23 @@ const ActivationKeyEditor = () => {
 
   // Dates shown next to the editor come from the editor, so they never disagree with it.
   const draftMetadata = useMemo(() => {
-    if (!jwtMetadata || !draft.payload) return jwtMetadata;
-    return {
-      ...jwtMetadata,
-      issuedAt: claimDate(draft.payload, "iat") ?? null,
-      expiresAt: claimDate(draft.payload, "exp") ?? null,
-    };
-  }, [jwtMetadata, draft.payload]);
+    if (jwtMetadata) {
+      if (!draft.payload) return jwtMetadata;
+      return {
+        ...jwtMetadata,
+        issuedAt: claimDate(draft.payload, "iat") ?? null,
+        expiresAt: claimDate(draft.payload, "exp") ?? null,
+      };
+    }
+    if (isDraft) {
+      return {
+        algorithm: signingAlgorithm,
+        issuedAt: draft.payload ? (claimDate(draft.payload, "iat") ?? null) : null,
+        expiresAt: draft.payload ? (claimDate(draft.payload, "exp") ?? null) : null,
+      };
+    }
+    return null;
+  }, [jwtMetadata, isDraft, signingAlgorithm, draft.payload]);
 
   const setClaimDate = useCallback(
     (claim: DateClaim) => (date: Date | undefined) => {
@@ -107,8 +146,9 @@ const ActivationKeyEditor = () => {
 
   const status = signingStatus({
     draft,
-    hasSigningKey: !!getKeyPairById(selectedKeyId),
+    hasSigningKey: !!selectedKey,
     signatureMismatch: validation?.errors?.signature === true,
+    hasToken: Boolean(jwt),
   });
 
   // Set initial selected key when keyPairs load
@@ -168,8 +208,8 @@ const ActivationKeyEditor = () => {
       const metadata = getJwtMetadata(value);
       let newAlgorithm: Algorithm | undefined;
 
-      if (metadata?.algorithm && SUPPORTED_ALGORITHMS.includes(metadata.algorithm as Algorithm)) {
-        newAlgorithm = metadata.algorithm as Algorithm;
+      if (isSupportedAlgorithm(metadata?.algorithm)) {
+        newAlgorithm = metadata.algorithm;
       }
 
       const payloadOnly = getPayloadJson(value);
@@ -214,8 +254,18 @@ const ActivationKeyEditor = () => {
     }
   }, [templates, getTemplateById]);
 
+  const handleStartFresh = useCallback(() => {
+    setSourceTemplateId(null);
+    dispatch({
+      type: "START_FRESH",
+      payload: {
+        editorValue: JSON.stringify(createStarterPayload(), null, 2),
+        algorithm: selectedKeyAlgorithm ?? "ES512",
+      },
+    });
+  }, [selectedKeyAlgorithm]);
+
   const handleSign = useCallback(async () => {
-    const selectedKey = getKeyPairById(selectedKeyId);
     if (!selectedKey) return;
 
     const payload = draft.payload;
@@ -226,17 +276,21 @@ const ActivationKeyEditor = () => {
 
     try {
       const exp = typeof payload.exp === "number" ? new Date(payload.exp * 1000) : undefined;
-      const newToken = await signJWT(payload, algorithm, selectedKey, exp);
+      const newToken = await signJWT(payload, signingAlgorithm, selectedKey, exp);
 
       dispatch({
         type: "SET_JWT",
-        payload: { jwt: newToken, editorValue: getPayloadJson(newToken) },
+        payload: {
+          jwt: newToken,
+          editorValue: getPayloadJson(newToken),
+          algorithm: signingAlgorithm,
+        },
       });
     } catch (error) {
       console.error("Signing error:", error);
       showError("Failed to sign activation key");
     }
-  }, [selectedKeyId, draft.payload, algorithm, getKeyPairById, showError]);
+  }, [selectedKey, draft.payload, signingAlgorithm, showError]);
 
   const copyToClipboard = useCallback(async (text: string) => {
     await navigator.clipboard.writeText(text);
@@ -274,7 +328,7 @@ const ActivationKeyEditor = () => {
   const saveTemplate = useSaveTemplate({
     jwt,
     editorValue,
-    algorithm,
+    algorithm: signingAlgorithm,
     selectedKeyId,
     sourceTemplateId,
     isJwtExpired,
@@ -292,49 +346,139 @@ const ActivationKeyEditor = () => {
         description="Create, decode, and validate Activation Keys"
       />
 
-      {!jwt && (
+      {!hasWorkspace && (
         <div className="-mt-4 mb-8 max-w-3xl space-y-3 text-sm leading-relaxed text-muted-foreground">
           <p>
-            An Activation Key is a signed token (a JWT, signed with ES512) that licenses a Beshu
-            product, ReadonlyREST or Anaphora, in one edition: Free, Pro or Enterprise. It states
-            who the licence is for, the edition, the cluster it covers, and when it was issued and
-            when it expires. The product checks the signature with the matching public key, so it
-            can verify a key offline, with no licence server. Any change to the contents breaks the
-            signature.
+            An Activation Key is a signed JWT (
+            <code className="font-mono text-xs">header.payload.signature</code>) that licenses a
+            Beshu product, ReadonlyREST or Anaphora, in one edition: Free, Pro or Enterprise. It
+            states who the licence is for, the edition, the cluster it covers, and when it was
+            issued and when it expires. The product checks the signature with the matching public
+            key, so it can verify a key offline, with no licence server. Any change to the claims
+            breaks the signature until you sign again.
           </p>
           <p>
-            <strong className="font-medium text-foreground">Licensors</strong> use this tool to
-            create keys and sign them with their private key.{" "}
-            <strong className="font-medium text-foreground">Licensees</strong> use it to decode a
-            key and read what it contains. Everything runs in your browser. Your keys and templates
-            stay on this device, and the page sends nothing to a server.
+            This tool supports classical{" "}
+            <strong className="font-medium text-foreground">ES512</strong> (ECDSA P-521) and
+            post-quantum <strong className="font-medium text-foreground">ML-DSA</strong> (ML-DSA-44,
+            ML-DSA-65, ML-DSA-87 per NIST FIPS 204 and RFC 9964) using{" "}
+            <code className="font-mono text-xs">@noble/post-quantum</code>.{" "}
+            <strong className="font-medium text-foreground">Licensors</strong> generate signing keys
+            on the{" "}
+            <Link to="/keys" className="text-foreground underline underline-offset-2">
+              Keys page
+            </Link>{" "}
+            and sign activation keys here.{" "}
+            <strong className="font-medium text-foreground">Licensees</strong> paste a key to decode
+            and verify its claims. Everything runs locally in your browser: keys, templates, and
+            tokens never leave your device.
           </p>
         </div>
       )}
 
-      {!jwt ? (
-        <Card>
-          <CardContent className="space-y-4 p-4 sm:p-6">
-            <Textarea
-              placeholder="Paste your Activation Key here"
-              value={inputValue}
-              onChange={(e) => handleInputChange(e.target.value)}
-              className="ak-input"
-            />
-            <div className="flex flex-wrap items-center justify-between gap-3">
-              <p className="border-l-2 border-primary/70 pl-3 text-sm text-muted-foreground">
-                Decode, edit and re-sign a key, or start from a template.
-              </p>
-              <TemplatePicker
-                templates={templates}
-                onPick={(template) => {
-                  setSourceTemplateId(template.id);
-                  handleInputChange(template.activationKey);
-                }}
+      {!hasWorkspace ? (
+        <div className="space-y-6">
+          <Card>
+            <CardContent className="space-y-4 p-4 sm:p-6">
+              <Textarea
+                placeholder="Paste your Activation Key here"
+                value={inputValue}
+                onChange={(e) => handleInputChange(e.target.value)}
+                className="ak-input"
               />
-            </div>
-          </CardContent>
-        </Card>
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <p className="border-l-2 border-primary/70 pl-3 text-sm text-muted-foreground">
+                  Decode, edit and re-sign a key, create a fresh one, or start from a template.
+                </p>
+                <div className="flex flex-wrap items-center gap-2">
+                  <Button type="button" variant="outline" onClick={handleStartFresh}>
+                    <Plus aria-hidden="true" className="h-4 w-4" />
+                    New activation key
+                  </Button>
+                  <TemplatePicker
+                    templates={templates}
+                    onPick={(template) => {
+                      setSourceTemplateId(template.id);
+                      handleInputChange(template.activationKey);
+                    }}
+                  />
+                </div>
+              </div>
+            </CardContent>
+          </Card>
+
+          <div className="text-left">
+            <button
+              type="button"
+              onClick={() => setShowGuide((prev) => !prev)}
+              aria-expanded={showGuide}
+              aria-controls="ak-guide-panel"
+              className="flex min-h-8 items-center gap-2 rounded-md text-sm text-muted-foreground hover:text-foreground transition-colors focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 ring-offset-background"
+            >
+              <ChevronRight
+                aria-hidden="true"
+                className={`h-4 w-4 transition-transform ${showGuide ? "rotate-90" : ""}`}
+              />
+              <span className="font-medium">How activation keys &amp; signing algorithms work</span>
+            </button>
+
+            {showGuide && (
+              <div
+                id="ak-guide-panel"
+                className="mt-3 space-y-4 rounded-lg border bg-card/60 p-4 text-sm text-muted-foreground sm:p-5"
+              >
+                <div className="grid gap-4 sm:grid-cols-2">
+                  <div className="space-y-1.5">
+                    <p className="font-medium text-foreground">Quick workflow</p>
+                    <ol className="list-decimal list-inside space-y-1 text-xs leading-relaxed">
+                      <li>
+                        Create or import an ES512 or ML-DSA key pair on the{" "}
+                        <Link to="/keys" className="text-foreground underline underline-offset-2">
+                          Keys page
+                        </Link>
+                        .
+                      </li>
+                      <li>
+                        Click{" "}
+                        <strong className="font-medium text-foreground">New activation key</strong>,
+                        paste an existing key, or load a saved template.
+                      </li>
+                      <li>
+                        Edit the JSON payload or pick <code className="font-mono">Issued</code> and{" "}
+                        <code className="font-mono">Expiry</code> dates.
+                      </li>
+                      <li>
+                        Select your signing key and click{" "}
+                        <strong className="font-medium text-foreground">
+                          Generate Activation Key
+                        </strong>{" "}
+                        to produce the signed JWT.
+                      </li>
+                    </ol>
+                  </div>
+
+                  <div className="space-y-1.5">
+                    <p className="font-medium text-foreground">JWT format &amp; migration</p>
+                    <p className="text-xs leading-relaxed">
+                      Each activation key is a standard compact JWS whose protected header names its
+                      algorithm (<code className="font-mono">ES512</code>,{" "}
+                      <code className="font-mono">ML-DSA-44</code>,{" "}
+                      <code className="font-mono">ML-DSA-65</code>, or{" "}
+                      <code className="font-mono">ML-DSA-87</code>). Selecting a key of another
+                      algorithm lets you re-sign any existing payload or template to migrate from
+                      ES512 to post-quantum ML-DSA in one click.
+                    </p>
+                  </div>
+                </div>
+
+                <div className="space-y-2 border-t pt-4">
+                  <p className="font-medium text-foreground">Supported signature algorithms</p>
+                  <AlgorithmReferenceTable />
+                </div>
+              </div>
+            )}
+          </div>
+        </div>
       ) : (
         <Card>
           <div className="flex items-center justify-between border-b px-4 py-2 sm:px-6">
@@ -384,9 +528,11 @@ const ActivationKeyEditor = () => {
                     <SaveTemplatePopover
                       saveTemplate={saveTemplate}
                       disabledReason={
-                        isDirty
-                          ? "Generate the key first: it does not include your edits"
-                          : undefined
+                        !jwt
+                          ? "Generate the key first: it has not been signed yet"
+                          : isDirty
+                            ? "Generate the key first: it does not include your edits"
+                            : undefined
                       }
                     />
                   </div>
@@ -450,7 +596,10 @@ const ActivationKeyEditor = () => {
                 )}
                 {draftMetadata && (
                   <div className="mt-3">
-                    <ValidityNotice expiresAt={draftMetadata.expiresAt} pending={isDirty} />
+                    <ValidityNotice
+                      expiresAt={draftMetadata.expiresAt}
+                      pending={isDirty || isDraft}
+                    />
                   </div>
                 )}
 
@@ -473,13 +622,32 @@ const ActivationKeyEditor = () => {
                       <SelectValue placeholder="Select a key for signing" />
                     </SelectTrigger>
                     <SelectContent>
-                      {keyPairs.map((key) => (
-                        <SelectItem key={key.id} value={key.id}>
-                          {key.name} ({algorithm.startsWith("HS") ? "Symmetric" : "Asymmetric"})
-                        </SelectItem>
-                      ))}
+                      {keyPairs.map((key) => {
+                        const detected = detectKeyPairAlgorithm(key);
+                        return (
+                          <SelectItem key={key.id} value={key.id}>
+                            {key.name} ({detected ?? "Asymmetric"})
+                          </SelectItem>
+                        );
+                      })}
                     </SelectContent>
                   </Select>
+                  {jwt &&
+                    jwtMetadata?.algorithm &&
+                    selectedKeyAlgorithm &&
+                    jwtMetadata.algorithm !== selectedKeyAlgorithm && (
+                      <p className="text-xs text-muted-foreground">
+                        Re-signing will switch the signature algorithm from{" "}
+                        <span className="font-mono font-medium text-foreground">
+                          {jwtMetadata.algorithm}
+                        </span>{" "}
+                        to{" "}
+                        <span className="font-mono font-medium text-foreground">
+                          {selectedKeyAlgorithm}
+                        </span>
+                        .
+                      </p>
+                    )}
                 </div>
 
                 {/* Action Buttons */}
@@ -496,7 +664,12 @@ const ActivationKeyEditor = () => {
                 </div>
 
                 <div className="mt-3">
-                  <SigningStatus id={ids.statusId} status={status} onRevert={revertEdits} />
+                  <SigningStatus
+                    id={ids.statusId}
+                    status={status}
+                    onRevert={revertEdits}
+                    canRevert={Boolean(jwt)}
+                  />
                 </div>
 
                 {jwt && (

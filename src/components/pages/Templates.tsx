@@ -282,6 +282,12 @@ const Templates = () => {
           }
         />
 
+        <p className="-mt-4 mb-6 max-w-3xl text-sm leading-relaxed text-muted-foreground">
+          Templates save sample activation keys locally in your browser so you can open one in the
+          Editor, adjust claims or dates, and sign it with any ES512 or ML-DSA key. Keep templates
+          expired so a saved draft cannot be distributed as an active licence by mistake.
+        </p>
+
         {/* Add New Template Form */}
         {isAddingNew && (
           <Card className="mb-6 border-primary/20">

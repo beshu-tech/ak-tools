@@ -23,7 +23,7 @@ const walk = (dir: string): string[] =>
 
 beforeAll(() => {
   outDir = mkdtempSync(path.join(tmpdir(), "ak-tools-build-"));
-  execFileSync("npx", ["vite", "build", "--outDir", outDir, "--emptyOutDir"], {
+  execFileSync("npx", ["vp", "build", "--outDir", outDir, "--emptyOutDir"], {
     cwd: root,
     stdio: "pipe",
   });
@@ -71,6 +71,7 @@ describe("production build output", () => {
       "Activation Key Editor",
       "Keys Management",
       "Reusable activation key configurations",
+      "ML-DSA-65",
     ]) {
       expect(js).toContain(marker);
     }

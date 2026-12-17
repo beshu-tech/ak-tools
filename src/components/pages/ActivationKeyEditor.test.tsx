@@ -12,6 +12,7 @@ import {
   signToken,
 } from "../../test/fixtures";
 import type { KeyPair } from "../../types/activationKey";
+import { generateKeyPair, validateJWTSignature } from "../../utils/activationKey";
 
 // Monaco cannot run in a DOM emulator: replace it with a plain textarea.
 vi.mock("@monaco-editor/react", () => ({
@@ -925,5 +926,70 @@ describe("ActivationKeyEditor — templates", () => {
       expect(all[0].id).toBe("ta");
       expect(all[0].description).toBe("desc");
     });
+  });
+});
+
+describe("ActivationKeyEditor — fresh activation keys & ML-DSA", () => {
+  it("creates and signs a brand-new activation key from scratch using an ML-DSA-65 key", async () => {
+    const pqKey = await generateKeyPair("ML-DSA-65");
+    pqKey.name = "PQ Prod";
+    seedKeyPairs([pqKey]);
+    const { user } = renderEditor();
+
+    await user.click(screen.getByRole("button", { name: /new activation key/i }));
+    const editor = await monaco();
+    expect(JSON.parse(editor.value)).toMatchObject({
+      iss: "https://api.beshu.tech",
+      aud: "Anaphora",
+    });
+    expect(document.querySelector("[data-status]")).toHaveAttribute("data-status", "unsigned");
+    expect(screen.getByText("ML-DSA-65")).toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: /generate activation key/i }));
+    const signed = await waitFor(() => currentToken());
+
+    expect(jose.decodeProtectedHeader(signed).alg).toBe("ML-DSA-65");
+    expect(await validateJWTSignature(signed, pqKey)).toEqual({
+      isValid: true,
+      error: null,
+      errors: undefined,
+    });
+    await waitFor(() => expect(validationIndicator()).toBe("valid"));
+  });
+
+  it("migrates an existing ES512 token to ML-DSA-65 when re-signed with an ML-DSA-65 key", async () => {
+    const pqKey = await generateKeyPair("ML-DSA-65");
+    pqKey.name = "PQ Key";
+    seedKeyPairs([keyPair, pqKey]);
+    const esToken = await signToken(keyPair, { sub: "migrate-me" }, { exp: FUTURE });
+    const { user } = renderEditor();
+    await pasteToken(user, esToken);
+    await monaco();
+    await waitFor(() => expect(validationIndicator()).toBe("valid"));
+
+    await user.click(screen.getByRole("combobox"));
+    await user.click(await screen.findByRole("option", { name: /PQ Key \(ML-DSA-65\)/ }));
+
+    expect(await screen.findByText(/switch the signature algorithm from/i)).toBeInTheDocument();
+    await waitFor(() => expect(validationIndicator()).toBe("invalid"));
+
+    const migrated = await sign(user);
+    expect(jose.decodeProtectedHeader(migrated).alg).toBe("ML-DSA-65");
+    expect(decodePayload(migrated).sub).toBe("migrate-me");
+    expect((await validateJWTSignature(migrated, pqKey)).isValid).toBe(true);
+    await waitFor(() => expect(validationIndicator()).toBe("valid"));
+  });
+
+  it("toggles the self-documentation guide on the start screen", async () => {
+    const { user } = renderEditor();
+    const toggle = screen.getByRole("button", {
+      name: /How activation keys & signing algorithms work/i,
+    });
+    expect(screen.queryByText("Quick workflow")).not.toBeInTheDocument();
+    await user.click(toggle);
+    expect(screen.getByText("Quick workflow")).toBeInTheDocument();
+    for (const alg of ["ES512", "ML-DSA-44", "ML-DSA-65", "ML-DSA-87"]) {
+      expect(screen.getByRole("cell", { name: alg })).toBeInTheDocument();
+    }
   });
 });

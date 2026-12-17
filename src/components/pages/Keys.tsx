@@ -13,17 +13,23 @@ import {
 } from "lucide-react";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "../ui/tooltip";
 import { PageHeader } from "../ui/page-header";
-import { KeyPair } from "../../types/activationKey";
+import {
+  ALGORITHM_INFO,
+  isMlDsaAlgorithm,
+  KeyPair,
+  type SupportedAlgorithm,
+} from "../../types/activationKey";
 import { KeyPairForm } from "../keys/key-pair-form";
 import { clearChangedErrors } from "../keys/key-pair-errors";
 import { KeyDisplay } from "../keys/key-display";
+import { AlgorithmReferenceTable } from "../docs/AlgorithmReferenceTable";
 import {
   validateKeyPair,
   hasValidationErrors,
   getFirstError,
   type KeyPairValidationErrors,
 } from "../../utils/validation";
-import { generateEC512KeyPair } from "../../utils/activationKey";
+import { detectKeyPairAlgorithm, generateKeyPair } from "../../utils/activationKey";
 import { exportKeyPairToZip, importKeyPairFromZip } from "../../utils/file-utils";
 import { useKeyPairs } from "../../hooks/use-key-pairs";
 import { useToast } from "../../hooks/use-toast";
@@ -59,6 +65,7 @@ const Keys = () => {
 
   const [expandedId, setExpandedId] = useState<string | null>(null);
   const [showSec1Info, setShowSec1Info] = useState(false);
+  const [showAlgorithmsInfo, setShowAlgorithmsInfo] = useState(false);
   const [createErrors, setCreateErrors] = useState<KeyPairValidationErrors>({});
   const [editErrors, setEditErrors] = useState<KeyPairValidationErrors>({});
   const [createFailedSubmits, setCreateFailedSubmits] = useState(0);
@@ -166,15 +173,18 @@ const Keys = () => {
     closeEditForm(editingKeyPair.id);
   };
 
-  const handleGenerateKeys = async () => {
+  const handleGenerateKeys = async (algorithm: SupportedAlgorithm = "ES512") => {
     try {
-      const generatedPair = await generateEC512KeyPair();
+      const generatedPair = await generateKeyPair(algorithm);
+      const currentName = newKeyPair.name.trim();
+      const keepName = currentName && !/^Generated .+ Key Pair$/.test(currentName);
       setNewKeyPair({
-        name: generatedPair.name,
+        name: keepName ? newKeyPair.name : generatedPair.name,
         publicKey: generatedPair.publicKey,
         privateKey: generatedPair.privateKey,
         createdAt: generatedPair.createdAt,
       });
+      setCreateErrors({});
       success("Keys generated successfully");
     } catch (err) {
       showError(err instanceof Error ? err.message : "Error generating key pair");
@@ -214,7 +224,7 @@ const Keys = () => {
     <div>
       <PageHeader
         title="Keys Management"
-        description="Manage your key pairs. All keys should be in PKCS#8 PEM format."
+        description="Create, import, and manage ES512 and post-quantum ML-DSA signing key pairs (PKCS#8 / SPKI PEM)."
         actions={
           <>
             <input
@@ -319,6 +329,8 @@ const Keys = () => {
                 const isEditing = editingId === pair.id;
                 const isOpen = expandedId === pair.id || isEditing;
                 const panelId = `key-details-${pair.id}`;
+                const detectedAlg = detectKeyPairAlgorithm(pair);
+                const algInfo = detectedAlg ? ALGORITHM_INFO[detectedAlg] : null;
                 return (
                   <li key={pair.id}>
                     <Card>
@@ -341,6 +353,18 @@ const Keys = () => {
                             <span className="truncate">{pair.name}</span>
                           </button>
                         </CardTitle>
+
+                        {detectedAlg && (
+                          <span
+                            className={
+                              isMlDsaAlgorithm(detectedAlg)
+                                ? "shrink-0 rounded-sm bg-primary/10 px-2 py-0.5 font-mono text-xs font-medium text-primary"
+                                : "shrink-0 rounded-sm bg-muted px-2 py-0.5 font-mono text-xs font-medium text-muted-foreground"
+                            }
+                          >
+                            {detectedAlg}
+                          </span>
+                        )}
 
                         <div className="flex shrink-0 gap-1">
                           <Tooltip delayDuration={0}>
@@ -414,6 +438,14 @@ const Keys = () => {
                             />
                           ) : (
                             <>
+                              {algInfo && (
+                                <p className="text-xs text-muted-foreground">
+                                  <span className="font-mono font-medium text-foreground">
+                                    {algInfo.id}
+                                  </span>{" "}
+                                  · {algInfo.family} · {algInfo.standard} · {algInfo.securityLevel}
+                                </p>
+                              )}
                               <div className="mb-12">
                                 <KeyDisplay
                                   label="Public Key (PEM)"
@@ -436,6 +468,60 @@ const Keys = () => {
               })}
             </ul>
           </TooltipProvider>
+        )}
+      </div>
+
+      <div className="mt-8 border-t pt-6 text-left">
+        <button
+          type="button"
+          onClick={() => setShowAlgorithmsInfo((prev) => !prev)}
+          aria-expanded={showAlgorithmsInfo}
+          aria-controls="algorithms-info"
+          className="flex min-h-8 items-center gap-2 rounded-md text-sm text-muted-foreground hover:text-foreground transition-colors focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 ring-offset-background"
+        >
+          <ChevronRight
+            aria-hidden="true"
+            className={`h-4 w-4 transition-transform ${showAlgorithmsInfo ? "rotate-90" : ""}`}
+          />
+          <span className="font-medium">Supported algorithms, PEM formats &amp; storage</span>
+        </button>
+
+        {showAlgorithmsInfo && (
+          <div
+            id="algorithms-info"
+            className="mt-3 space-y-4 rounded-lg border bg-card/60 p-4 text-sm text-muted-foreground sm:p-5"
+          >
+            <div className="space-y-2 text-xs leading-relaxed">
+              <p>
+                <strong className="font-medium text-foreground">Local-only storage:</strong> Key
+                pairs are generated in your browser and saved only in{" "}
+                <code className="font-mono">localStorage</code>. Export important key pairs as ZIP
+                archives before clearing site data.
+              </p>
+              <p>
+                <strong className="font-medium text-foreground">Standard PEM encoding:</strong> Both{" "}
+                <code className="font-mono">ES512</code> and{" "}
+                <code className="font-mono">ML-DSA</code> keys use standard{" "}
+                <code className="font-mono">SPKI</code> (
+                <code className="font-mono">PUBLIC KEY</code>) and{" "}
+                <code className="font-mono">PKCS#8</code> (
+                <code className="font-mono">PRIVATE KEY</code>) PEM files. Generated ML-DSA private
+                keys use the compact{" "}
+                <strong className="font-medium text-foreground">RFC 9881</strong> 32-byte seed form;
+                imported keys also accept expanded-key and composite RFC 9881 encodings (compatible
+                with OpenSSL 3.5+, Node.js, and Java/BouncyCastle).
+              </p>
+              <p>
+                <strong className="font-medium text-foreground">How keys are used:</strong> Ship the{" "}
+                <code className="font-mono">public_key.pem</code> with the product for offline JWT
+                verification. Keep <code className="font-mono">private_key.pem</code> secret to sign
+                activation keys in the Editor.
+              </p>
+            </div>
+            <div className="border-t pt-4">
+              <AlgorithmReferenceTable />
+            </div>
+          </div>
         )}
       </div>
     </div>

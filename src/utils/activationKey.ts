@@ -4,8 +4,17 @@ import {
   ActivationKeyMetadata,
   KeyPair,
   Algorithm,
+  SupportedAlgorithm,
   ValidationResult,
+  isMlDsaAlgorithm,
 } from "../types/activationKey";
+import {
+  detectKeyAlgorithm,
+  extractMlDsaPublicKeyFromPrivate,
+  generateMlDsaKeyPair,
+  signMlDsaJwt,
+  verifyMlDsaJwt,
+} from "./mldsa";
 
 /** Epoch seconds as used by the JWT `iat` / `exp` claims. */
 export const toEpochSeconds = (date: Date): number => Math.floor(date.getTime() / 1000);
@@ -182,6 +191,13 @@ const assertPkcs8 = (privateKey: string): void => {
   }
 };
 
+export const detectKeyPairAlgorithm = (
+  keyPair: Pick<KeyPair, "privateKey" | "publicKey"> | undefined,
+): SupportedAlgorithm | null => {
+  if (!keyPair) return null;
+  return detectKeyAlgorithm(keyPair.privateKey) ?? detectKeyAlgorithm(keyPair.publicKey);
+};
+
 export const signJWT = async (
   payload: jose.JWTPayload,
   algorithm: Algorithm,
@@ -194,6 +210,11 @@ export const signJWT = async (
       throw new Error("Private key is required");
     }
     assertPkcs8(keyPair.privateKey);
+
+    if (isMlDsaAlgorithm(algorithm)) {
+      return signMlDsaJwt(payload, algorithm, keyPair.privateKey, expiryDate);
+    }
+
     const privateKey = await jose.importPKCS8(keyPair.privateKey, algorithm);
 
     const builder = new jose.SignJWT(payload)
@@ -226,6 +247,20 @@ export const validateJWTSignature = async (
 
   try {
     const { alg } = jose.decodeProtectedHeader(jwt);
+    const keyAlg = detectKeyAlgorithm(keyPair.publicKey);
+    if (keyAlg && alg && keyAlg !== alg) {
+      const message = `Key algorithm (${keyAlg}) does not match token algorithm (${alg})`;
+      return {
+        isValid: false,
+        error: message,
+        errors: { signature: true, expired: false, message },
+      };
+    }
+
+    if (isMlDsaAlgorithm(alg)) {
+      return verifyMlDsaJwt(jwt, alg, keyPair.publicKey);
+    }
+
     const publicKey = await jose.importSPKI(keyPair.publicKey, alg ?? "");
     await jose.jwtVerify(jwt, publicKey);
 
@@ -269,9 +304,23 @@ export const generateEC512KeyPair = async (): Promise<KeyPair> => {
   }
 };
 
+/** Generates a fresh key pair in PKCS#8 / SPKI PEM format for any supported algorithm. */
+export const generateKeyPair = async (
+  algorithm: SupportedAlgorithm = "ES512",
+): Promise<KeyPair> => {
+  if (isMlDsaAlgorithm(algorithm)) {
+    return generateMlDsaKeyPair(algorithm);
+  }
+  return generateEC512KeyPair();
+};
+
 // Optional helper to extract public key from private key
 export const extractPublicKeyFromPrivate = async (privateKeyString: string): Promise<string> => {
   try {
+    const detected = detectKeyAlgorithm(privateKeyString);
+    if (isMlDsaAlgorithm(detected)) {
+      return extractMlDsaPublicKeyFromPrivate(privateKeyString);
+    }
     const privateKey = await jose.importPKCS8(privateKeyString, "ES512", { extractable: true });
     // A private key cannot be exported as SPKI directly: drop the private part of its JWK first.
     const jwk = await jose.exportJWK(privateKey);

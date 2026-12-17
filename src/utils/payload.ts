@@ -3,6 +3,31 @@ import { getPayloadJson, toEpochSeconds } from "./activationKey";
 export type Payload = Record<string, unknown>;
 export type DateClaim = "exp" | "iat";
 
+/** Starter claims for a brand-new activation key created in the editor. */
+export const createStarterPayload = (now = new Date()): Payload => {
+  const iat = toEpochSeconds(now);
+  const expDate = new Date(now);
+  expDate.setFullYear(expDate.getFullYear() + 1);
+  return {
+    iss: "https://api.beshu.tech",
+    aud: "Anaphora",
+    sub: "customer-id",
+    iat,
+    exp: toEpochSeconds(expDate),
+    licensor: {
+      name: "Beshu Tech",
+    },
+    licensee: {
+      name: "Customer Name",
+    },
+    license: {
+      edition: "pro",
+      cluster_uuid: "*",
+      isTrial: false,
+    },
+  };
+};
+
 /** Parses the editor text. Returns null unless it is a JSON object. */
 export const parsePayload = (json: string): Payload | null => {
   try {
@@ -61,20 +86,29 @@ export const deriveDraft = (editorValue: string, jwt: string): EditorDraft => {
   return { payload, hasEdits: !payload || !signed || !samePayload(payload, signed) };
 };
 
-export type SigningStatus = "invalid-json" | "no-key" | "edited" | "key-mismatch" | "up-to-date";
+export type SigningStatus =
+  | "invalid-json"
+  | "no-key"
+  | "unsigned"
+  | "edited"
+  | "key-mismatch"
+  | "up-to-date";
 
 /** What the Generate button and the status line tell the user. */
 export const signingStatus = (input: {
   draft: EditorDraft;
   hasSigningKey: boolean;
   signatureMismatch: boolean;
+  /** False when drafting a brand-new activation key that has not been signed yet. */
+  hasToken?: boolean;
 }): SigningStatus => {
   if (!input.draft.payload) return "invalid-json";
   if (!input.hasSigningKey) return "no-key";
+  if (input.hasToken === false) return "unsigned";
   if (input.draft.hasEdits) return "edited";
   if (input.signatureMismatch) return "key-mismatch";
   return "up-to-date";
 };
 
 export const canGenerate = (status: SigningStatus) =>
-  status === "edited" || status === "key-mismatch";
+  status === "unsigned" || status === "edited" || status === "key-mismatch";

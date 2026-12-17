@@ -1,4 +1,5 @@
-import { KeyPair } from "../types/activationKey";
+import { KeyPair, isMlDsaAlgorithm } from "../types/activationKey";
+import { decodeMlDsaPkcs8Pem, decodeMlDsaSpkiPem, detectKeyAlgorithm } from "./mldsa";
 
 // Validation constants
 const MIN_NAME_LENGTH = 2;
@@ -92,6 +93,29 @@ export function validateKeyPair(keyPair: Partial<KeyPair>): KeyPairValidationErr
   const privateKeyError = validatePrivateKeyFormat(keyPair.privateKey ?? "");
   if (privateKeyError) {
     errors.privateKey = privateKeyError;
+  }
+
+  // If a PEM declares an ML-DSA OID, verify its full RFC 9881 DER structure.
+  const pubAlg = !publicKeyError ? detectKeyAlgorithm(keyPair.publicKey ?? "") : null;
+  if (!publicKeyError && isMlDsaAlgorithm(pubAlg)) {
+    try {
+      decodeMlDsaSpkiPem(keyPair.publicKey ?? "");
+    } catch (err) {
+      errors.publicKey = err instanceof Error ? err.message : "Invalid ML-DSA public key";
+    }
+  }
+
+  const privAlg = !privateKeyError ? detectKeyAlgorithm(keyPair.privateKey ?? "") : null;
+  if (!privateKeyError && isMlDsaAlgorithm(privAlg)) {
+    try {
+      decodeMlDsaPkcs8Pem(keyPair.privateKey ?? "");
+    } catch (err) {
+      errors.privateKey = err instanceof Error ? err.message : "Invalid ML-DSA private key";
+    }
+  }
+
+  if (!errors.publicKey && !errors.privateKey && pubAlg && privAlg && pubAlg !== privAlg) {
+    errors.privateKey = `Algorithm mismatch: public key is ${pubAlg}, private key is ${privAlg}`;
   }
 
   return errors;

@@ -36,6 +36,22 @@ describe("Editor accessibility (axe)", () => {
     await expectNoA11yViolations();
   });
 
+  it("empty state with guide open", async () => {
+    const { user } = renderApp(<ActivationKeyEditor />);
+    await user.click(
+      screen.getByRole("button", { name: /How activation keys & signing algorithms work/i }),
+    );
+    await expectNoA11yViolations();
+  });
+
+  it("fresh activation key draft", async () => {
+    seedKeyPairs([keyPair]);
+    const { user } = renderApp(<ActivationKeyEditor />);
+    await user.click(screen.getByRole("button", { name: /new activation key/i }));
+    await screen.findByTestId("monaco");
+    await expectNoA11yViolations();
+  });
+
   it("loaded key, up to date", async () => {
     await openEditor();
     await waitFor(() => screen.getByRole("img", { name: /signature is valid/i }));

@@ -219,6 +219,45 @@ describe("Keys page", () => {
         screen.queryByRole("button", { name: /Generate Random Keys/ }),
       ).not.toBeInTheDocument();
     });
+
+    it("generates an ML-DSA-65 key pair, shows its algorithm badge, and preserves custom names", async () => {
+      const { user } = renderApp(<Keys />);
+      await user.click(newButton());
+      await user.type(screen.getByLabelText("Name"), "Prod PQ");
+
+      await user.click(screen.getByRole("combobox", { name: "Key algorithm" }));
+      await user.click(await screen.findByRole("option", { name: /ML-DSA-65/ }));
+      await user.click(screen.getByRole("button", { name: /Generate Random Keys/ }));
+
+      expect(await screen.findByText("Keys generated successfully")).toBeInTheDocument();
+      expect(screen.getByLabelText("Name")).toHaveValue("Prod PQ");
+      expect(screen.getAllByText("ML-DSA-65")).toHaveLength(2); // public & private badges
+
+      await user.click(screen.getByRole("button", { name: "Create" }));
+      await waitFor(() => expect(stored()).toHaveLength(1));
+
+      expect(screen.getByText("Prod PQ")).toBeInTheDocument();
+      expect(screen.getByText("ML-DSA-65")).toBeInTheDocument();
+
+      await user.click(disclosure("Prod PQ"));
+      expect(screen.getByText(/Post-quantum.*NIST FIPS 204/)).toBeInTheDocument();
+    });
+  });
+
+  describe("algorithms and PEM format guide", () => {
+    it("toggles the supported algorithms reference panel", async () => {
+      const { user } = renderApp(<Keys />);
+      const toggle = screen.getByRole("button", {
+        name: /Supported algorithms, PEM formats & storage/,
+      });
+      expect(screen.queryByText("ML-DSA-87")).not.toBeInTheDocument();
+      await user.click(toggle);
+      for (const alg of ["ES512", "ML-DSA-44", "ML-DSA-65", "ML-DSA-87"]) {
+        expect(screen.getByRole("cell", { name: alg })).toBeInTheDocument();
+      }
+      await user.click(toggle);
+      expect(screen.queryByText("ML-DSA-87")).not.toBeInTheDocument();
+    });
   });
 
   describe("edit", () => {
