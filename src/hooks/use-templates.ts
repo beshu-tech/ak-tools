@@ -1,4 +1,4 @@
-import { useMemo } from "react";
+import { useCallback, useMemo } from "react";
 import { useLocalStorageCollection } from "./use-local-storage-collection";
 
 export interface AkTemplate {
@@ -31,6 +31,7 @@ interface UseTemplatesReturn {
   updateTemplate: (id: string, updates: Partial<Omit<AkTemplate, "id" | "createdAt">>) => void;
   deleteTemplate: (id: string) => void;
   getTemplateById: (id: string) => AkTemplate | undefined;
+  restoreDefaultTemplate: () => AkTemplate;
 }
 
 export function useTemplates(): UseTemplatesReturn {
@@ -42,7 +43,17 @@ export function useTemplates(): UseTemplatesReturn {
       storageKey: STORAGE_KEY,
       entityName: "templates",
       defaultItems: defaultTemplates,
+      seedOnce: true,
     });
+
+  const restoreDefaultTemplate = useCallback(() => {
+    const sample = DEFAULT_TEMPLATES[0];
+    return add({
+      name: sample.name,
+      description: sample.description,
+      activationKey: sample.activationKey,
+    });
+  }, [add]);
 
   return {
     templates: items,
@@ -52,5 +63,6 @@ export function useTemplates(): UseTemplatesReturn {
     updateTemplate: update,
     deleteTemplate: remove,
     getTemplateById: getById,
+    restoreDefaultTemplate,
   };
 }

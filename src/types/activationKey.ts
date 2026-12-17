@@ -77,7 +77,8 @@ export interface ActivationKeyMetadata {
 }
 
 /**
- * Structure for public/private key pairs
+ * Structure for public/private key pairs.
+ * An empty `privateKey` represents a verify-only (public key) entry.
  */
 export interface KeyPair {
   id: string;
@@ -86,6 +87,9 @@ export interface KeyPair {
   publicKey: string;
   createdAt: string;
 }
+
+export const isVerifyOnlyKeyPair = (pair: Pick<KeyPair, "privateKey"> | undefined): boolean =>
+  !pair?.privateKey?.trim();
 
 /**
  * Result of verifying an activation key's signature against a key pair.

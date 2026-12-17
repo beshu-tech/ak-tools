@@ -93,6 +93,60 @@ describe("buildTemplatePayload & parseJwtToTemplateFields", () => {
         customClaims: [{ id: "1", key: "constructor", value: "x" }],
       }),
     ).toMatch(/Invalid claim name/);
+    expect(
+      validateTemplateFields({
+        ...base,
+        customClaims: [{ id: "1", key: "exp", value: "99999999999" }],
+      }),
+    ).toMatch(/managed by the form/);
+  });
+
+  it("preserves nested licensor/licensee claims, jti, and dates when basePayload is passed", () => {
+    const basePayload = {
+      iss: "https://api.beshu.tech",
+      aud: ["Anaphora", "Anaphora-CLI"],
+      sub: "111",
+      iat: 1_700_000_000,
+      exp: 1_800_000_000,
+      jti: "keep-me-jti",
+      licensor: { name: "Anaphora", contact: ["a@b.com"], issuer: "a@b.com" },
+      licensee: {
+        name: "Acme",
+        buying_for: "SubOrg",
+        billing_email: "b@acme.com",
+        alt_emails: ["c@acme.com"],
+        address: ["1 Main St"],
+      },
+      license: { edition: "free", edition_name: "Free", cluster_uuid: "*", isTrial: false },
+    };
+    const fields = {
+      ...createDefaultTemplateFields(),
+      productName: "Anaphora",
+      edition: "pro",
+      editionName: "Pro",
+      licensorName: "Anaphora",
+      licensorIssuer: "a@b.com",
+      licenseeName: "Acme",
+      licenseeEmail: "b@acme.com",
+      subject: "111",
+    };
+
+    const rebuilt = buildTemplatePayload(fields, { basePayload, preserveDates: true });
+    expect(rebuilt).toMatchObject({
+      aud: ["Anaphora", "Anaphora-CLI"],
+      iat: 1_700_000_000,
+      exp: 1_800_000_000,
+      jti: "keep-me-jti",
+      licensor: { name: "Anaphora", contact: ["a@b.com"], issuer: "a@b.com" },
+      licensee: {
+        name: "Acme",
+        buying_for: "SubOrg",
+        billing_email: "b@acme.com",
+        alt_emails: ["c@acme.com"],
+        address: ["1 Main St"],
+      },
+      license: { edition: "pro", edition_name: "Pro", cluster_uuid: "*", isTrial: false },
+    });
   });
 
   it("builds an unsigned draft JWT when no signing key is given and round-trips through parser", async () => {

@@ -6,6 +6,7 @@ import { makeKeyPair, SEC1_PRIVATE_KEY, seedKeyPairs } from "../../test/fixtures
 import { renderApp } from "../../test/render";
 import type { KeyPair } from "../../types/activationKey";
 import { validateKeyPair } from "../../utils/validation";
+import { computePublicKeyFingerprint, generateKeyPair } from "../../utils/activationKey";
 
 let alice: KeyPair;
 let bob: KeyPair;
@@ -502,6 +503,7 @@ describe("Keys page accessibility", () => {
       expect(toggle).toHaveAttribute("aria-expanded", "false");
 
       await user.tab(); // Import
+      await user.tab(); // Export all (enabled because a key pair exists)
       await user.tab(); // New key pair
       await user.tab(); // SEC1 help
       await user.tab(); // disclosure
@@ -753,6 +755,330 @@ describe("Keys page accessibility", () => {
       for (const svg of document.querySelectorAll("svg")) {
         expect(svg).toHaveAttribute("aria-hidden", "true");
       }
+    });
+  });
+});
+
+describe("Keys page: verify-only, derive, mismatch, copy, fingerprint, bulk", () => {
+  const verifyOnlyBox = () => screen.getByLabelText("Verify-only (public key only)");
+  const verifyOnlyPair = (): KeyPair => ({
+    id: "verify-1",
+    name: "Support key",
+    publicKey: alice.publicKey,
+    privateKey: "",
+    createdAt: new Date().toISOString(),
+  });
+  const fileInput = () => document.querySelector('input[type="file"]') as HTMLInputElement;
+  const zipFile = async (name: string, files: Record<string, string>) => {
+    const zip = new JSZip();
+    for (const [path, content] of Object.entries(files)) zip.file(path, content);
+    const bytes = await zip.generateAsync({ type: "uint8array" });
+    return new File([bytes as BlobPart], name, { type: "application/zip" });
+  };
+  const captureDownloads = () => {
+    const blobs: Blob[] = [];
+    const names: string[] = [];
+    URL.createObjectURL = vi.fn((blob: Blob) => {
+      blobs.push(blob);
+      return "blob:mock";
+    });
+    URL.revokeObjectURL = vi.fn();
+    vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(function (
+      this: HTMLAnchorElement,
+    ) {
+      names.push(this.download);
+    });
+    return { blobs, names };
+  };
+
+  describe("verify-only keys", () => {
+    it("creates a key with only a public key and hides the private key field", async () => {
+      const { user } = renderApp(<Keys />);
+      await user.click(newButton());
+      expect(verifyOnlyBox()).not.toBeChecked();
+      await user.click(verifyOnlyBox());
+
+      expect(screen.queryByLabelText("Private key (PEM)")).not.toBeInTheDocument();
+      expect(
+        screen.queryByRole("button", { name: /Generate Random Keys/ }),
+      ).not.toBeInTheDocument();
+      expect(screen.getByText(/cannot sign activation keys/)).toBeInTheDocument();
+
+      await fillForm(user, { name: "Support key", publicKey: alice.publicKey });
+      await user.click(screen.getByRole("button", { name: "Create" }));
+
+      expect(await screen.findByText("Key pair created successfully")).toBeInTheDocument();
+      expect(stored()).toHaveLength(1);
+      expect(stored()[0].privateKey).toBe("");
+      expect(stored()[0].publicKey).toBe(alice.publicKey.trim());
+    });
+
+    it("still requires a private key unless verify-only is checked", async () => {
+      const { user } = renderApp(<Keys />);
+      await user.click(newButton());
+      await fillForm(user, { name: "Okay", publicKey: alice.publicKey });
+      await user.click(screen.getByRole("button", { name: "Create" }));
+      expect((await screen.findAllByText("Private key is required")).length).toBeGreaterThan(0);
+      expect(stored()).toHaveLength(0);
+    });
+
+    it("shows a Verify only badge outside the heading and omits the private key", async () => {
+      seedKeyPairs([verifyOnlyPair(), alice]);
+      const { user } = renderApp(<Keys />);
+
+      expect(screen.getAllByText("Verify only")).toHaveLength(1);
+      const heading = screen.getByRole("heading", { level: 2, name: "Support key" });
+      expect(within(heading).queryByText("Verify only")).not.toBeInTheDocument();
+
+      await user.click(disclosure("Support key"));
+      expect(screen.getByText("Public Key (PEM)")).toBeInTheDocument();
+      expect(screen.queryByText("Private Key (PEM)")).not.toBeInTheDocument();
+      expect(screen.getByText(/cannot sign/)).toBeInTheDocument();
+    });
+
+    it("edits a verify-only key and keeps it verify-only", async () => {
+      seedKeyPairs([verifyOnlyPair()]);
+      const { user } = renderApp(<Keys />);
+      await user.click(action("Edit", "Support key"));
+      expect(verifyOnlyBox()).toBeChecked();
+      expect(screen.queryByLabelText("Private key (PEM)")).not.toBeInTheDocument();
+
+      const name = screen.getByLabelText("Name");
+      await user.clear(name);
+      await user.type(name, "Licensee key");
+      await user.click(screen.getByRole("button", { name: "Save" }));
+
+      expect(await screen.findByText("Key pair updated")).toBeInTheDocument();
+      expect(stored()[0].name).toBe("Licensee key");
+      expect(stored()[0].privateKey).toBe("");
+    });
+
+    it("exports a verify-only key as a ZIP without private_key.pem", async () => {
+      seedKeyPairs([verifyOnlyPair()]);
+      const { blobs } = captureDownloads();
+      const { user } = renderApp(<Keys />);
+      await user.click(action("Export", "Support key"));
+      await screen.findByText("Exported Support key.zip");
+      const zip = await JSZip.loadAsync(await blobs[0].arrayBuffer());
+      expect(Object.keys(zip.files)).toEqual(["public_key.pem"]);
+    });
+  });
+
+  describe("derive public key", () => {
+    it("fills the public key from an ES512 private key", async () => {
+      const { user } = renderApp(<Keys />);
+      await user.click(newButton());
+      expect(screen.queryByRole("button", { name: "Derive from private key" })).toBeNull();
+      await fillForm(user, { privateKey: alice.privateKey });
+
+      await user.click(screen.getByRole("button", { name: "Derive from private key" }));
+      await waitFor(() =>
+        expect((screen.getByLabelText("Public key (PEM)") as HTMLTextAreaElement).value).toBe(
+          alice.publicKey.trim(),
+        ),
+      );
+    });
+
+    it("fills the public key from an ML-DSA-65 private key", async () => {
+      const pq = await generateKeyPair("ML-DSA-65");
+      const { user } = renderApp(<Keys />);
+      await user.click(newButton());
+      await fillForm(user, { privateKey: pq.privateKey });
+
+      await user.click(screen.getByRole("button", { name: "Derive from private key" }));
+      await waitFor(() =>
+        expect((screen.getByLabelText("Public key (PEM)") as HTMLTextAreaElement).value).toBe(
+          pq.publicKey.trim(),
+        ),
+      );
+    });
+
+    it("reports an error when the private key cannot be parsed", async () => {
+      vi.spyOn(console, "error").mockImplementation(() => {});
+      const { user } = renderApp(<Keys />);
+      await user.click(newButton());
+      await fillForm(user, {
+        privateKey: "-----BEGIN PRIVATE KEY-----\nbm9wZQ==\n-----END PRIVATE KEY-----",
+      });
+      await user.click(screen.getByRole("button", { name: "Derive from private key" }));
+      expect(await screen.findByText(/Cannot derive public key/)).toBeInTheDocument();
+      expect(screen.getByLabelText("Public key (PEM)")).toHaveValue("");
+    });
+
+    it("is not offered for verify-only keys", async () => {
+      const { user } = renderApp(<Keys />);
+      await user.click(newButton());
+      await fillForm(user, { privateKey: alice.privateKey });
+      expect(screen.getByRole("button", { name: "Derive from private key" })).toBeInTheDocument();
+      await user.click(verifyOnlyBox());
+      expect(screen.queryByRole("button", { name: "Derive from private key" })).toBeNull();
+    });
+  });
+
+  describe("key pair match", () => {
+    it("rejects a public key that does not belong to the private key (create)", async () => {
+      const { user } = renderApp(<Keys />);
+      await user.click(newButton());
+      await fillForm(user, {
+        name: "Mixed",
+        publicKey: bob.publicKey,
+        privateKey: alice.privateKey,
+      });
+      await user.click(screen.getByRole("button", { name: "Create" }));
+
+      expect(
+        (await screen.findAllByText("Public and private keys do not match")).length,
+      ).toBeGreaterThan(0);
+      expect(stored()).toHaveLength(0);
+      expect(screen.getByLabelText("Private key (PEM)")).toHaveAttribute("aria-invalid", "true");
+    });
+
+    it("rejects a mismatched edit and keeps the stored key unchanged", async () => {
+      seedKeyPairs([alice]);
+      const { user } = renderApp(<Keys />);
+      await user.click(action("Edit", "Alice key"));
+      const pub = screen.getByLabelText("Public key (PEM)");
+      await user.clear(pub);
+      await user.click(pub);
+      await user.paste(bob.publicKey);
+      await user.click(screen.getByRole("button", { name: "Save" }));
+
+      expect(
+        (await screen.findAllByText("Public and private keys do not match")).length,
+      ).toBeGreaterThan(0);
+      expect(stored()[0].publicKey).toBe(alice.publicKey);
+    });
+
+    it("rejects an ES512 public key with an ML-DSA private key (algorithm mismatch)", async () => {
+      const pq = await generateKeyPair("ML-DSA-65");
+      const { user } = renderApp(<Keys />);
+      await user.click(newButton());
+      await fillForm(user, {
+        name: "Mixed",
+        publicKey: alice.publicKey,
+        privateKey: pq.privateKey,
+      });
+      await user.click(screen.getByRole("button", { name: "Create" }));
+      expect(
+        (
+          await screen.findAllByText(
+            /Algorithm mismatch: public key is ES512, private key is ML-DSA-65/,
+          )
+        ).length,
+      ).toBeGreaterThan(0);
+      expect(stored()).toHaveLength(0);
+    });
+  });
+
+  describe("copy button", () => {
+    it("copies the PEM, announces it, and never puts the PEM in an accessible name", async () => {
+      seedKeyPairs([alice]);
+      const { user } = renderApp(<Keys />);
+      await user.click(disclosure("Alice key"));
+
+      const copy = screen.getByRole("button", { name: "Copy private key" });
+      expect(copy.getAttribute("aria-label")).not.toMatch(/BEGIN/);
+      await user.click(copy);
+
+      expect(await navigator.clipboard.readText()).toBe(alice.privateKey);
+      expect(await screen.findByText("Private key copied")).toBeInTheDocument();
+      expect(screen.getByText("Private key copied")).toHaveAttribute("role", "status");
+
+      await user.click(screen.getByRole("button", { name: "Copy public key" }));
+      expect(await navigator.clipboard.readText()).toBe(alice.publicKey);
+    });
+
+    it("clears the confirmation after two seconds", async () => {
+      seedKeyPairs([alice]);
+      const { user } = renderApp(<Keys />);
+      await user.click(disclosure("Alice key"));
+      await user.click(screen.getByRole("button", { name: "Copy public key" }));
+      expect(await screen.findByText("Public key copied")).toBeInTheDocument();
+      await waitFor(() => expect(screen.queryByText("Public key copied")).not.toBeInTheDocument(), {
+        timeout: 3000,
+      });
+    });
+  });
+
+  describe("fingerprint", () => {
+    it("shows the SHA-256 fingerprint of the public key in the expanded card", async () => {
+      seedKeyPairs([alice]);
+      const expected = await computePublicKeyFingerprint(alice.publicKey);
+      expect(expected).toMatch(/^SHA256:([0-9A-F]{2}:){7}[0-9A-F]{2}$/);
+
+      const { user } = renderApp(<Keys />);
+      expect(screen.queryByText(expected!)).not.toBeInTheDocument();
+      await user.click(disclosure("Alice key"));
+      expect(await screen.findByText(expected!)).toBeInTheDocument();
+    });
+  });
+
+  describe("bulk export and import", () => {
+    it("disables Export all when there are no key pairs", () => {
+      renderApp(<Keys />);
+      expect(screen.getByRole("button", { name: "Export all key pairs to ZIP" })).toBeDisabled();
+    });
+
+    it("exports all key pairs in one ZIP, one folder each", async () => {
+      seedKeyPairs([alice, bob, verifyOnlyPair()]);
+      const { blobs, names } = captureDownloads();
+      const { user } = renderApp(<Keys />);
+      await user.click(screen.getByRole("button", { name: "Export all key pairs to ZIP" }));
+
+      expect(await screen.findByText("Exported 3 key pairs")).toBeInTheDocument();
+      expect(names).toEqual(["ak-keys.zip"]);
+      const zip = await JSZip.loadAsync(await blobs[0].arrayBuffer());
+      expect(
+        Object.keys(zip.files)
+          .filter((f) => !f.endsWith("/"))
+          .sort(),
+      ).toEqual([
+        "Alice-key/private_key.pem",
+        "Alice-key/public_key.pem",
+        "Bob-key/private_key.pem",
+        "Bob-key/public_key.pem",
+        "Support-key/public_key.pem",
+      ]);
+    });
+
+    it("imports a multi-key bundle directly, skipping invalid entries", async () => {
+      const { user } = renderApp(<Keys />);
+      const file = await zipFile("bundle.zip", {
+        "Alice key/public_key.pem": alice.publicKey,
+        "Alice key/private_key.pem": alice.privateKey,
+        "Verify only/public_key.pem": bob.publicKey,
+        "Broken/public_key.pem": "not a key",
+        "Broken/private_key.pem": "not a key",
+        "Mismatch/public_key.pem": bob.publicKey,
+        "Mismatch/private_key.pem": alice.privateKey,
+      });
+      await user.upload(fileInput(), file);
+
+      expect(await screen.findByText("Imported 2 key pairs")).toBeInTheDocument();
+      expect(await screen.findByText(/Skipped invalid key pairs: Broken/)).toBeInTheDocument();
+      expect(
+        screen.getByText(/Mismatch \(Public and private keys do not match\)/),
+      ).toBeInTheDocument();
+      const byName = Object.fromEntries(stored().map((k) => [k.name, k]));
+      expect(Object.keys(byName).sort()).toEqual(["Alice key", "Verify only"]);
+      expect(byName["Verify only"].privateKey).toBe("");
+      expect(screen.queryByPlaceholderText("Name")).not.toBeInTheDocument();
+    });
+
+    it("pre-fills a verify-only create form from a single public-key ZIP", async () => {
+      const { user } = renderApp(<Keys />);
+      await user.upload(
+        fileInput(),
+        await zipFile("Licensee.zip", { "public_key.pem": alice.publicKey }),
+      );
+
+      expect(await screen.findByText("Key pair imported - review and save")).toBeInTheDocument();
+      expect(verifyOnlyBox()).toBeChecked();
+      expect(screen.getByPlaceholderText("Name")).toHaveValue("Licensee");
+
+      await user.click(screen.getByRole("button", { name: "Create" }));
+      await waitFor(() => expect(stored()).toHaveLength(1));
+      expect(stored()[0].privateKey).toBe("");
     });
   });
 });

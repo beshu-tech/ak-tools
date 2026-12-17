@@ -12,7 +12,8 @@ import {
 } from "../../types/activationKey";
 import type { KeyPairValidationErrors } from "../../utils/validation";
 import { detectKeyAlgorithm } from "../../utils/mldsa";
-import { Wand2 } from "lucide-react";
+import { KeyRound, Wand2 } from "lucide-react";
+import { extractPublicKeyFromPrivate } from "../../utils/activationKey";
 import { KeyTextarea } from "./key-textarea";
 import { KEY_PAIR_FIELDS, type KeyPairField } from "./key-pair-errors";
 import "./key-pair-form.css";
@@ -28,6 +29,11 @@ export interface KeyPairFormProps {
   errors?: KeyPairValidationErrors;
   /** Increase on every failed submit: the first invalid field then takes the focus. */
   failedSubmits?: number;
+  /** Verify-only: the entry keeps a public key and no private key. */
+  verifyOnly?: boolean;
+  onVerifyOnlyChange?: (verifyOnly: boolean) => void;
+  /** Called with the message when "Derive from private key" fails. */
+  onDeriveError?: (message: string) => void;
 }
 
 type Field = KeyPairField;
@@ -63,6 +69,9 @@ export const KeyPairForm: React.FC<KeyPairFormProps> = ({
   onGenerateKeys,
   errors = {},
   failedSubmits = 0,
+  verifyOnly = false,
+  onVerifyOnlyChange,
+  onDeriveError,
 }) => {
   const uid = useId();
   const ids = {
@@ -70,7 +79,9 @@ export const KeyPairForm: React.FC<KeyPairFormProps> = ({
     publicKey: `${uid}-publicKey`,
     privateKey: `${uid}-privateKey`,
     algorithm: `${uid}-algorithm`,
+    verifyOnly: `${uid}-verify-only`,
   };
+  const [deriving, setDeriving] = useState(false);
   const errorId = (field: Field) => `${ids[field]}-error`;
   const describedBy = (field: Field) => (errors[field] ? errorId(field) : undefined);
 
@@ -98,6 +109,23 @@ export const KeyPairForm: React.FC<KeyPairFormProps> = ({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [failedSubmits]);
 
+  const canDerive = !verifyOnly && Boolean(keyPair.privateKey?.trim());
+  const handleDerive = async () => {
+    setDeriving(true);
+    try {
+      const publicKey = await extractPublicKeyFromPrivate((keyPair.privateKey ?? "").trim());
+      onChange({ ...keyPair, publicKey: publicKey.trim() });
+    } catch (err) {
+      onDeriveError?.(
+        err instanceof Error && err.message
+          ? `Cannot derive public key: ${err.message}`
+          : "Cannot derive public key from this private key",
+      );
+    } finally {
+      setDeriving(false);
+    }
+  };
+
   return (
     <div className="space-y-6">
       <div className="space-y-2">
@@ -119,7 +147,7 @@ export const KeyPairForm: React.FC<KeyPairFormProps> = ({
         <FieldError id={errorId("name")} message={errors.name} />
       </div>
 
-      {mode === "create" && onGenerateKeys && (
+      {mode === "create" && onGenerateKeys && !verifyOnly && (
         <div className="rounded-lg border bg-muted/40 p-4 space-y-3">
           <div className="flex flex-wrap items-end gap-3">
             <div className="min-w-[240px] flex-1 space-y-1.5">
@@ -164,7 +192,21 @@ export const KeyPairForm: React.FC<KeyPairFormProps> = ({
           <Label htmlFor={ids.publicKey} className={labelClass}>
             Public key (PEM)
           </Label>
-          <DetectedBadge algorithm={detectedPublicAlg} />
+          <div className="flex items-center gap-2">
+            {canDerive && (
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                disabled={deriving}
+                onClick={handleDerive}
+              >
+                <KeyRound className="h-4 w-4" aria-hidden="true" />
+                Derive from private key
+              </Button>
+            )}
+            <DetectedBadge algorithm={detectedPublicAlg} />
+          </div>
         </div>
         <KeyTextarea
           ref={publicKeyRef}
@@ -179,25 +221,44 @@ export const KeyPairForm: React.FC<KeyPairFormProps> = ({
         <FieldError id={errorId("publicKey")} message={errors.publicKey} />
       </div>
 
-      <div className="space-y-2">
-        <div className="flex items-center justify-between gap-2">
-          <Label htmlFor={ids.privateKey} className={labelClass}>
-            Private key (PEM)
-          </Label>
-          <DetectedBadge algorithm={detectedPrivateAlg} />
-        </div>
-        <KeyTextarea
-          ref={privateKeyRef}
-          id={ids.privateKey}
-          value={keyPair.privateKey || ""}
-          onChange={(value) => onChange({ ...keyPair, privateKey: value })}
-          placeholder="Private Key (PEM)"
-          required
-          invalid={!!errors.privateKey}
-          describedBy={describedBy("privateKey")}
+      <div className="flex items-start gap-2">
+        <input
+          id={ids.verifyOnly}
+          type="checkbox"
+          checked={verifyOnly}
+          onChange={(e) => onVerifyOnlyChange?.(e.target.checked)}
+          className="mt-0.5 h-4 w-4 rounded-sm border-input"
         />
-        <FieldError id={errorId("privateKey")} message={errors.privateKey} />
+        <Label htmlFor={ids.verifyOnly} className="cursor-pointer select-none">
+          Verify-only (public key only)
+        </Label>
       </div>
+
+      {verifyOnly ? (
+        <p className="text-sm text-muted-foreground">
+          A verify-only key validates signatures in the Editor but cannot sign activation keys.
+        </p>
+      ) : (
+        <div className="space-y-2">
+          <div className="flex items-center justify-between gap-2">
+            <Label htmlFor={ids.privateKey} className={labelClass}>
+              Private key (PEM)
+            </Label>
+            <DetectedBadge algorithm={detectedPrivateAlg} />
+          </div>
+          <KeyTextarea
+            ref={privateKeyRef}
+            id={ids.privateKey}
+            value={keyPair.privateKey || ""}
+            onChange={(value) => onChange({ ...keyPair, privateKey: value })}
+            placeholder="Private Key (PEM)"
+            required
+            invalid={!!errors.privateKey}
+            describedBy={describedBy("privateKey")}
+          />
+          <FieldError id={errorId("privateKey")} message={errors.privateKey} />
+        </div>
+      )}
 
       <div className="flex flex-wrap justify-end items-center gap-2">
         <Button type="button" variant="outline" onClick={onCancel}>

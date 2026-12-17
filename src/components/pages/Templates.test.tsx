@@ -106,6 +106,37 @@ describe("Templates page", () => {
       expect(screen.getByText(/ES512 · Expires Jun 15, 2031/)).toBeInTheDocument();
     });
 
+    it("shows product, edition, algorithm and expiry alongside the description", async () => {
+      const rich = await signToken(
+        keyPair,
+        { aud: "ReadonlyREST", license: { edition: "ent", edition_name: "Enterprise" } },
+        { exp: noon(2031), iat: noon(2020) },
+      );
+      seedTemplates([tpl("1", "Rich", rich, "my description")]);
+      renderTemplates();
+      const card = cardOf("Rich");
+      expect(within(card).getByText("my description")).toBeInTheDocument();
+      expect(within(card).getByText("ReadonlyREST")).toBeInTheDocument();
+      expect(within(card).getByText("Enterprise")).toBeInTheDocument();
+      expect(within(card).getByText(/ES512 · Expires Jun 15, 2031/)).toBeInTheDocument();
+    });
+
+    it("falls back to the edition id and omits pills for missing claims", async () => {
+      const partial = await signToken(
+        keyPair,
+        { license: { edition: "ent" } },
+        { exp: noon(2001), iat: noon(2000) },
+      );
+      seedTemplates([tpl("1", "Partial", partial), tpl("2", "Bare", activeKey)]);
+      renderTemplates();
+      expect(within(cardOf("Partial")).getByText("ent")).toBeInTheDocument();
+      expect(
+        within(cardOf("Partial")).getByText(/ES512 · Expired Jun 15, 2001/),
+      ).toBeInTheDocument();
+      expect(within(cardOf("Bare")).queryByText("ent")).not.toBeInTheDocument();
+      expect(within(cardOf("Bare")).getByText(/ES512 · Expires Jun 15, 2031/)).toBeInTheDocument();
+    });
+
     it('marks expired keys as "Expired" and omits the "Active" badge', () => {
       seedTemplates([tpl("1", "Old one", expiredKey), tpl("2", "Live one", activeKey)]);
       renderTemplates();
@@ -473,9 +504,7 @@ describe("Templates page", () => {
       expect(screen.getByLabelText("Name")).toBeInTheDocument();
     });
 
-    // Characterization of current behaviour: an empty stored list is treated as "never
-    // initialised", so the default template comes back on the next load.
-    it("re-seeds the default template on reload after everything was deleted", async () => {
+    it("stays empty on reload after everything was deleted, and restores the example on demand", async () => {
       seedTemplates([tpl("1", "Alpha", activeKey, "first")]);
       const first = renderTemplates();
       await first.user.click(edit("Alpha"));
@@ -484,8 +513,14 @@ describe("Templates page", () => {
       await screen.findByText("No templates yet");
       first.unmount();
 
-      renderTemplates();
-      expect(await screen.findByText("Anaphora Free Edition")).toBeInTheDocument();
+      const second = renderTemplates();
+      expect(await screen.findByText("No templates yet")).toBeInTheDocument();
+      expect(screen.queryByText("Anaphora Free Edition")).not.toBeInTheDocument();
+
+      await second.user.click(screen.getByRole("button", { name: "Restore example template" }));
+      expect(await screen.findByText("Example template restored")).toBeInTheDocument();
+      expect(screen.getByText("Anaphora Free Edition")).toBeInTheDocument();
+      expect(stored().map((t) => t.name)).toEqual(["Anaphora Free Edition"]);
     });
   });
 

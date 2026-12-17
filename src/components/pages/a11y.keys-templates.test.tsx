@@ -143,6 +143,17 @@ describe("Keys page structure", () => {
     expect(violations()).toEqual([]);
   });
 
+  it("verify-only key card and verify-only create form", async () => {
+    const pubOnly = { ...alice, id: "pub-only", name: "Support Public", privateKey: "" };
+    seedKeyPairs([pubOnly]);
+    const { user } = keysPage();
+    await user.click(screen.getByRole("button", { name: "Support Public" }));
+    expect(violations()).toEqual([]);
+    await user.click(screen.getByRole("button", { name: /New key pair/ }));
+    await user.click(screen.getByLabelText(/Verify-only/i));
+    expect(violations()).toEqual([]);
+  });
+
   it("editing, with validation errors", async () => {
     seedKeyPairs([alice, bob]);
     const { user } = keysPage();

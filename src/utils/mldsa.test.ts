@@ -12,6 +12,7 @@ import {
   signJWT,
   validateActivationKeyFormat,
   validateJWTSignature,
+  verifyKeyPairMatch,
 } from "./activationKey";
 import {
   base64UrlToBytes,
@@ -151,6 +152,45 @@ describe("ML-DSA key generation, RFC 9881 PEM & RFC 9964 JWT", () => {
     );
     expect(tamperedSig.isValid).toBe(false);
     expect(tamperedSig.errors?.signature).toBe(true);
+
+    // Non-canonical trailing base64url bits on ML-DSA-44 signature (2420 % 3 !== 0)
+    const token44 = await signJWT({ sub: "ok" }, "ML-DSA-44", key44, exp);
+    const [h44, p44, s44] = token44.split(".");
+    const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    const lastIdx = alphabet.indexOf(s44[s44.length - 1]);
+    const malleatedChar = alphabet[lastIdx ^ 1];
+    const malleated = await validateJWTSignature(
+      `${h44}.${p44}.${s44.slice(0, -1)}${malleatedChar}`,
+      key44,
+    );
+    expect(malleated.isValid).toBe(false);
+    expect(malleated.error).toMatch(/Non-canonical/);
+
+    // Rejects unsupported crit header and non-numeric exp
+    const critHeader = bytesToBase64Url(
+      new TextEncoder().encode(JSON.stringify({ alg: "ML-DSA-44", crit: ["x"] })),
+    );
+    const critCheck = await validateJWTSignature(`${critHeader}.${p44}.${s44}`, key44);
+    expect(critCheck.isValid).toBe(false);
+    expect(critCheck.error).toMatch(/crit/);
+
+    const strExpToken = await signJWT(
+      { sub: "bad-exp", exp: "9999999999" as unknown as number },
+      "ML-DSA-44",
+      key44,
+    );
+    const strExpCheck = await validateJWTSignature(strExpToken, key44);
+    expect(strExpCheck.isValid).toBe(false);
+    expect(strExpCheck.error).toMatch(/"exp" claim must be a number/);
+
+    // Corrupted `tr` inside an expandedKey-only Form B PKCS#8 fails verifyKeyPairMatch
+    const seed = new Uint8Array(32).fill(9);
+    const { secretKey, publicKey } = NOBLE_SIGNER["ML-DSA-65"].keygen(seed);
+    const pubPem = encodeMlDsaSpkiPem("ML-DSA-65", publicKey);
+    const brokenExpanded = new Uint8Array(secretKey);
+    brokenExpanded[64] ^= 0xff; // `tr` starts at byte 64 (after rho[32] + K[32])
+    const brokenFormB = toPkcs8Pem("ML-DSA-65", derTlv(0x04, brokenExpanded));
+    expect(await verifyKeyPairMatch(pubPem, brokenFormB)).toBe(false);
 
     // Wrong key of same algorithm
     const wrongKey = await validateJWTSignature(token65, other65);

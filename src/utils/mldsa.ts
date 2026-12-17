@@ -84,7 +84,12 @@ export const base64UrlToBytes = (b64url: string): Uint8Array => {
   const padded = b64url.replace(/-/g, "+").replace(/_/g, "/");
   const mod = padded.length % 4;
   if (mod === 1) throw new Error("Invalid base64url length");
-  return base64ToBytes(mod === 0 ? padded : padded + "=".repeat(4 - mod));
+  const bytes = base64ToBytes(mod === 0 ? padded : padded + "=".repeat(4 - mod));
+  // Reject non-canonical trailing bits so signatures cannot be malleated.
+  if (bytesToBase64Url(bytes) !== b64url) {
+    throw new Error("Non-canonical base64url encoding");
+  }
+  return bytes;
 };
 
 const encodePem = (label: "PUBLIC KEY" | "PRIVATE KEY", der: Uint8Array): string => {
@@ -459,6 +464,19 @@ export const verifyMlDsaJwt = (
     }
 
     const [headerPart, payloadPart, signaturePart] = parts;
+    const header = JSON.parse(textDecoder.decode(base64UrlToBytes(headerPart))) as Record<
+      string,
+      unknown
+    >;
+    if (header.crit !== undefined) {
+      const message = 'Unsupported "crit" header parameter';
+      return {
+        isValid: false,
+        error: message,
+        errors: { signature: true, expired: false, message },
+      };
+    }
+
     const decodedKey = decodeMlDsaSpkiPem(publicKeyPem);
     if (decodedKey.algorithm !== algorithm) {
       const message = `Key algorithm (${decodedKey.algorithm}) does not match token algorithm (${algorithm})`;
@@ -491,7 +509,22 @@ export const verifyMlDsaJwt = (
       };
     }
 
-    const claims = JSON.parse(textDecoder.decode(base64UrlToBytes(payloadPart))) as JWTPayload;
+    const claims = JSON.parse(textDecoder.decode(base64UrlToBytes(payloadPart))) as Record<
+      string,
+      unknown
+    >;
+    for (const field of ["exp", "nbf", "iat"] as const) {
+      const val = claims[field];
+      if (val !== undefined && (typeof val !== "number" || !Number.isFinite(val))) {
+        const message = `"${field}" claim must be a number`;
+        return {
+          isValid: false,
+          error: message,
+          errors: { signature: true, expired: false, message },
+        };
+      }
+    }
+
     const now = Math.floor(Date.now() / 1000);
 
     if (typeof claims.nbf === "number" && now < claims.nbf) {

@@ -15,11 +15,14 @@ export interface KeyPairValidationErrors {
  * Validates private key format
  * Returns error message if invalid, null if valid
  */
-export function validatePrivateKeyFormat(key: string): string | null {
+export function validatePrivateKeyFormat(
+  key: string,
+  options?: { optional?: boolean },
+): string | null {
   const trimmed = key.trim();
 
   if (!trimmed) {
-    return "Private key is required";
+    return options?.optional ? null : "Private key is required";
   }
 
   if (trimmed.includes("-----BEGIN EC PRIVATE KEY-----")) {
@@ -77,7 +80,10 @@ export function validateKeyPairName(name: string): string | null {
  * Validates an entire key pair object
  * Returns an object with field-specific errors, empty object if all valid
  */
-export function validateKeyPair(keyPair: Partial<KeyPair>): KeyPairValidationErrors {
+export function validateKeyPair(
+  keyPair: Partial<KeyPair>,
+  options?: { allowVerifyOnly?: boolean },
+): KeyPairValidationErrors {
   const errors: KeyPairValidationErrors = {};
 
   const nameError = validateKeyPairName(keyPair.name ?? "");
@@ -90,7 +96,9 @@ export function validateKeyPair(keyPair: Partial<KeyPair>): KeyPairValidationErr
     errors.publicKey = publicKeyError;
   }
 
-  const privateKeyError = validatePrivateKeyFormat(keyPair.privateKey ?? "");
+  const privateKeyError = validatePrivateKeyFormat(keyPair.privateKey ?? "", {
+    optional: options?.allowVerifyOnly,
+  });
   if (privateKeyError) {
     errors.privateKey = privateKeyError;
   }
@@ -105,8 +113,10 @@ export function validateKeyPair(keyPair: Partial<KeyPair>): KeyPairValidationErr
     }
   }
 
-  const privAlg = !privateKeyError ? detectKeyAlgorithm(keyPair.privateKey ?? "") : null;
-  if (!privateKeyError && isMlDsaAlgorithm(privAlg)) {
+  const hasPrivate = Boolean((keyPair.privateKey ?? "").trim());
+  const privAlg =
+    !privateKeyError && hasPrivate ? detectKeyAlgorithm(keyPair.privateKey ?? "") : null;
+  if (!privateKeyError && hasPrivate && isMlDsaAlgorithm(privAlg)) {
     try {
       decodeMlDsaPkcs8Pem(keyPair.privateKey ?? "");
     } catch (err) {

@@ -2,9 +2,11 @@ import JSZip from "jszip";
 import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 import { fakeToken } from "../test/fixtures";
 import {
+  exportAllKeyPairsToZip,
   exportKeyPairToZip,
   exportTemplatesToJson,
   exportTemplateToJson,
+  importKeyBundleFromZip,
   importKeyPairFromZip,
   importTemplatesFromJson,
 } from "./file-utils";
@@ -83,6 +85,32 @@ describe("importKeyPairFromZip", () => {
     await exportKeyPairToZip({ name: "rt", publicKey: "A", privateKey: "B" });
     const back = await importKeyPairFromZip(new File([captured!], "rt.zip"));
     expect(back).toEqual({ name: "rt", publicKey: "A", privateKey: "B" });
+  });
+
+  it("exports and re-imports a multi-key bundle including verify-only keys", async () => {
+    let captured: Blob | undefined;
+    let download = "";
+    Object.assign(window.URL, {
+      createObjectURL: (b: Blob) => ((captured = b), "blob:keys"),
+      revokeObjectURL: () => {},
+    });
+    vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(function (
+      this: HTMLAnchorElement,
+    ) {
+      download = this.download;
+    });
+
+    await exportAllKeyPairsToZip([
+      { name: "Prod PQ", publicKey: "PUB1", privateKey: "PRIV1" },
+      { name: "Support Verify", publicKey: "PUB2", privateKey: "" },
+    ]);
+    expect(download).toBe("ak-keys.zip");
+
+    const imported = await importKeyBundleFromZip(new File([captured!], "ak-keys.zip"));
+    expect(imported).toEqual([
+      { name: "Prod-PQ", publicKey: "PUB1", privateKey: "PRIV1" },
+      { name: "Support-Verify", publicKey: "PUB2", privateKey: "" },
+    ]);
   });
 });
 
@@ -179,5 +207,28 @@ describe("template JSON export / import", () => {
         new File([JSON.stringify([{ name: "Bad", activationKey: "only.two" }])], "badjwt.json"),
       ),
     ).rejects.toThrow(/invalid activation key/i);
+
+    await expect(
+      importTemplatesFromJson(
+        new File(
+          [
+            JSON.stringify([
+              { name: "Dup", activationKey: validJwt },
+              { name: "dup", activationKey: otherJwt },
+            ]),
+          ],
+          "dup.json",
+        ),
+      ),
+    ).rejects.toThrow(/Duplicate template name/);
+  });
+
+  it("sanitizes '..' key names when exporting a multi-key ZIP bundle", async () => {
+    const dl = captureDownload();
+    await exportAllKeyPairsToZip([{ name: "..", publicKey: "PUB", privateKey: "" }]);
+    const zip = await JSZip.loadAsync(await dl.getBlob().arrayBuffer());
+    const paths = Object.keys(zip.files);
+    expect(paths).toContain("key/public_key.pem");
+    expect(paths.some((p) => p.includes(".."))).toBe(false);
   });
 });

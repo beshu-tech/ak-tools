@@ -6,11 +6,25 @@ import { renderApp } from "../../test/render";
 import { expectNoA11yViolations } from "../../test/a11y";
 import { makeKeyPair, seedKeyPairs, signToken } from "../../test/fixtures";
 import type { KeyPair } from "../../types/activationKey";
+import { generateKeyPair, signJWT } from "../../utils/activationKey";
 import { useToast } from "../../hooks/use-toast";
 
 vi.mock("@monaco-editor/react", () => ({
-  default: ({ value, options }: { value?: string; options?: { ariaLabel?: string } }) => (
-    <textarea data-testid="monaco" aria-label={options?.ariaLabel} value={value} readOnly />
+  default: ({
+    value,
+    options,
+    onChange,
+  }: {
+    value?: string;
+    options?: { ariaLabel?: string };
+    onChange?: (v: string | undefined) => void;
+  }) => (
+    <textarea
+      data-testid="monaco"
+      aria-label={options?.ariaLabel}
+      value={value}
+      onChange={(e) => onChange?.(e.target.value)}
+    />
   ),
 }));
 
@@ -60,7 +74,6 @@ describe("Editor accessibility (axe)", () => {
 
   it("loaded key with unsigned edits (outdated badge, aria-disabled actions)", async () => {
     await openEditor();
-    // The mocked editor is read-only: drive the payload through the Revert-free path instead.
     const editor = screen.getByTestId("monaco") as HTMLTextAreaElement;
     const payload = { ...JSON.parse(editor.value), sub: "changed" };
     fireEvent.change(editor, { target: { value: JSON.stringify(payload) } });
@@ -78,6 +91,41 @@ describe("Editor accessibility (axe)", () => {
     const { user } = await openEditor();
     await user.click(screen.getByRole("button", { name: /save as template/i }));
     await screen.findByRole("dialog", { name: /save as template/i });
+    await expectNoA11yViolations();
+  });
+
+  it("form view", async () => {
+    const { user } = await openEditor();
+    await user.click(screen.getByRole("button", { name: "Form" }));
+    await screen.findByLabelText("Product (aud)");
+    await expectNoA11yViolations();
+  });
+
+  it("form view with invalid JSON", async () => {
+    const { user } = await openEditor();
+    fireEvent.change(screen.getByTestId("monaco"), { target: { value: "{ broken" } });
+    await user.click(screen.getByRole("button", { name: "Form" }));
+    await screen.findByTestId("form-invalid-json");
+    await expectNoA11yViolations();
+  });
+
+  it("token inspector expanded", async () => {
+    const { user } = await openEditor();
+    await user.click(screen.getByRole("button", { name: /token details/i }));
+    await screen.findByTestId("token-header");
+    await expectNoA11yViolations();
+  });
+
+  it("verify-only key selected", async () => {
+    const pqKey = await generateKeyPair("ML-DSA-44");
+    seedKeyPairs([{ ...pqKey, name: "PQ public", privateKey: "" }]);
+    const ctx = renderApp(<ActivationKeyEditor />);
+    await ctx.user.click(screen.getByPlaceholderText(/paste your activation key/i));
+    await ctx.user.paste(await signJWT({ sub: "x" }, "ML-DSA-44", pqKey, new Date(FUTURE * 1000)));
+    await waitFor(() =>
+      screen.getByText((_, el) => el?.getAttribute("data-status") === "verify-only-key"),
+    );
+    await screen.findByTestId("matched-key");
     await expectNoA11yViolations();
   });
 

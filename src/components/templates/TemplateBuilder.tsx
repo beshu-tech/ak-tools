@@ -7,6 +7,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from ".
 import {
   ALGORITHM_INFO,
   SUPPORTED_ALGORITHMS,
+  isVerifyOnlyKeyPair,
   type KeyPair,
   type SupportedAlgorithm,
 } from "../../types/activationKey";
@@ -34,6 +35,10 @@ export interface TemplateBuilderProps {
   onAlgorithmChange: (alg: SupportedAlgorithm) => void;
   /** Inline error message shown when builder validation fails. */
   error?: string | null;
+  /** Original decoded payload when editing an existing template, for accurate preview. */
+  basePayload?: Record<string, unknown>;
+  /** True while original dates from `basePayload` should stay untouched. */
+  preserveDates?: boolean;
 }
 
 export function TemplateBuilder({
@@ -45,6 +50,8 @@ export function TemplateBuilder({
   algorithm,
   onAlgorithmChange,
   error,
+  basePayload,
+  preserveDates,
 }: TemplateBuilderProps) {
   const uid = useId();
   const [showOrgDetails, setShowOrgDetails] = useState(false);
@@ -89,10 +96,22 @@ export function TemplateBuilder({
     update({ customClaims: fields.customClaims.filter((row) => row.id !== id) });
   };
 
+  const signingKeys = useMemo(
+    () => keyPairs.filter((pair) => !isVerifyOnlyKeyPair(pair)),
+    [keyPairs],
+  );
+
   const previewJson = useMemo(() => {
-    const payload = buildTemplatePayload(fields, { jti: "<generated-on-save>" });
+    const payload = buildTemplatePayload(fields, {
+      jti:
+        basePayload && typeof basePayload.jti === "string"
+          ? basePayload.jti
+          : "<generated-on-save>",
+      basePayload,
+      preserveDates,
+    });
     return JSON.stringify(payload, null, 2);
-  }, [fields]);
+  }, [fields, basePayload, preserveDates]);
 
   const isUnsigned = selectedKeyId === UNSIGNED_KEY_VALUE;
 
@@ -406,7 +425,7 @@ export function TemplateBuilder({
               <SelectItem value={UNSIGNED_KEY_VALUE}>
                 Unsigned draft (sign later in Editor)
               </SelectItem>
-              {keyPairs.map((pair) => {
+              {signingKeys.map((pair) => {
                 const detected = detectKeyPairAlgorithm(pair);
                 return (
                   <SelectItem key={pair.id} value={pair.id}>

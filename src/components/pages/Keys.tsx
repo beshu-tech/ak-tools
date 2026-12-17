@@ -10,12 +10,14 @@ import {
   Download,
   Upload,
   ChevronRight,
+  Package,
 } from "lucide-react";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "../ui/tooltip";
 import { PageHeader } from "../ui/page-header";
 import {
   ALGORITHM_INFO,
   isMlDsaAlgorithm,
+  isVerifyOnlyKeyPair,
   KeyPair,
   type SupportedAlgorithm,
 } from "../../types/activationKey";
@@ -29,8 +31,17 @@ import {
   getFirstError,
   type KeyPairValidationErrors,
 } from "../../utils/validation";
-import { detectKeyPairAlgorithm, generateKeyPair } from "../../utils/activationKey";
-import { exportKeyPairToZip, importKeyPairFromZip } from "../../utils/file-utils";
+import {
+  computePublicKeyFingerprint,
+  detectKeyPairAlgorithm,
+  generateKeyPair,
+  verifyKeyPairMatch,
+} from "../../utils/activationKey";
+import {
+  exportAllKeyPairsToZip,
+  exportKeyPairToZip,
+  importKeyBundleFromZip,
+} from "../../utils/file-utils";
 import { useKeyPairs } from "../../hooks/use-key-pairs";
 import { useToast } from "../../hooks/use-toast";
 import { useConfirmedDelete } from "../../hooks/use-confirmed-delete";
@@ -42,6 +53,38 @@ const EMPTY_KEY_PAIR: Omit<KeyPair, "id"> = {
   publicKey: "",
   privateKey: "",
   createdAt: "",
+};
+
+const KEY_MISMATCH_ERROR = "Public and private keys do not match";
+
+const VerifyOnlyBadge = () => (
+  <span className="shrink-0 rounded-sm border px-2 py-0.5 text-xs font-medium text-muted-foreground">
+    Verify only
+  </span>
+);
+
+/** Short SHA-256 fingerprint of a public key, shown once it resolves. */
+const KeyFingerprint = ({ publicKey }: { publicKey: string }) => {
+  const [fingerprint, setFingerprint] = useState<string | null>(null);
+  useEffect(() => {
+    let cancelled = false;
+    setFingerprint(null);
+    computePublicKeyFingerprint(publicKey).then(
+      (value) => {
+        if (!cancelled) setFingerprint(value);
+      },
+      () => {},
+    );
+    return () => {
+      cancelled = true;
+    };
+  }, [publicKey]);
+  if (!fingerprint) return null;
+  return (
+    <p className="text-xs text-muted-foreground">
+      Public key fingerprint: <code className="font-mono text-foreground">{fingerprint}</code>
+    </p>
+  );
 };
 
 const Keys = () => {
@@ -70,6 +113,8 @@ const Keys = () => {
   const [editErrors, setEditErrors] = useState<KeyPairValidationErrors>({});
   const [createFailedSubmits, setCreateFailedSubmits] = useState(0);
   const [editFailedSubmits, setEditFailedSubmits] = useState(0);
+  const [createVerifyOnly, setCreateVerifyOnly] = useState(false);
+  const [editVerifyOnly, setEditVerifyOnly] = useState(false);
 
   // Focus targets. A handler asks for a focus move; it runs after the next render,
   // when the target exists (or is enabled again).
@@ -95,11 +140,13 @@ const Keys = () => {
   const closeCreateForm = () => {
     resetNewKeyPair();
     setCreateErrors({});
+    setCreateVerifyOnly(false);
     focusRequest.current = focusNewButton;
   };
   const closeEditForm = (id: string) => {
     cancelEditing();
     setEditErrors({});
+    setEditVerifyOnly(false);
     focusRequest.current = () => editRefs.current.get(id)?.focus();
   };
 
@@ -107,10 +154,17 @@ const Keys = () => {
     const trimmedKeyPair = {
       name: newKeyPair.name.trim(),
       publicKey: newKeyPair.publicKey.trim(),
-      privateKey: newKeyPair.privateKey.trim(),
+      privateKey: createVerifyOnly ? "" : newKeyPair.privateKey.trim(),
     };
 
-    const errors = validateKeyPair(trimmedKeyPair);
+    const errors = validateKeyPair(trimmedKeyPair, { allowVerifyOnly: createVerifyOnly });
+    if (!hasValidationErrors(errors) && !createVerifyOnly) {
+      if (
+        (await verifyKeyPairMatch(trimmedKeyPair.publicKey, trimmedKeyPair.privateKey)) === false
+      ) {
+        errors.privateKey = KEY_MISMATCH_ERROR;
+      }
+    }
     if (hasValidationErrors(errors)) {
       setCreateErrors(errors);
       setCreateFailedSubmits((n) => n + 1);
@@ -151,16 +205,23 @@ const Keys = () => {
     setExpandedId(expandedId === id ? null : id);
   };
 
-  const handleUpdateKey = () => {
+  const handleUpdateKey = async () => {
     if (!editingKeyPair) return;
 
     const trimmedKeyPair = {
       name: editingKeyPair.name.trim(),
       publicKey: editingKeyPair.publicKey.trim(),
-      privateKey: editingKeyPair.privateKey.trim(),
+      privateKey: editVerifyOnly ? "" : editingKeyPair.privateKey.trim(),
     };
 
-    const errors = validateKeyPair(trimmedKeyPair);
+    const errors = validateKeyPair(trimmedKeyPair, { allowVerifyOnly: editVerifyOnly });
+    if (!hasValidationErrors(errors) && !editVerifyOnly) {
+      if (
+        (await verifyKeyPairMatch(trimmedKeyPair.publicKey, trimmedKeyPair.privateKey)) === false
+      ) {
+        errors.privateKey = KEY_MISMATCH_ERROR;
+      }
+    }
     if (hasValidationErrors(errors)) {
       setEditErrors(errors);
       setEditFailedSubmits((n) => n + 1);
@@ -200,24 +261,65 @@ const Keys = () => {
     }
   };
 
+  const handleExportAll = async () => {
+    try {
+      await exportAllKeyPairsToZip(keyPairs);
+      success(`Exported ${keyPairs.length} key ${keyPairs.length === 1 ? "pair" : "pairs"}`);
+    } catch (err) {
+      showError(err instanceof Error ? err.message : "Error exporting key pairs");
+    }
+  };
+
+  /** Returns the validation error of an imported entry, or null when it can be saved. */
+  const importProblem = async (pair: { name: string; publicKey: string; privateKey: string }) => {
+    const errors = validateKeyPair(pair, { allowVerifyOnly: !pair.privateKey });
+    if (hasValidationErrors(errors)) return getFirstError(errors) ?? "Validation failed";
+    if (pair.privateKey && (await verifyKeyPairMatch(pair.publicKey, pair.privateKey)) === false) {
+      return KEY_MISMATCH_ERROR;
+    }
+    return null;
+  };
+
   const handleImport = async (event: React.ChangeEvent<HTMLInputElement>) => {
-    const file = event.target.files?.[0];
+    const input = event.target;
+    const file = input.files?.[0];
     if (!file) return;
 
     try {
-      const importedPair = await importKeyPairFromZip(file);
-      setNewKeyPair({
-        ...importedPair,
-        createdAt: new Date().toISOString(),
-      });
-      startAdding();
-      success("Key pair imported - review and save");
+      const imported = await importKeyBundleFromZip(file);
+      if (imported.length === 1) {
+        const [importedPair] = imported;
+        setNewKeyPair({ ...importedPair, createdAt: new Date().toISOString() });
+        setCreateVerifyOnly(!importedPair.privateKey.trim());
+        setCreateErrors({});
+        startAdding();
+        success("Key pair imported - review and save");
+      } else {
+        let count = 0;
+        const skipped: string[] = [];
+        for (const entry of imported) {
+          const pair = {
+            name: entry.name.trim(),
+            publicKey: entry.publicKey.trim(),
+            privateKey: entry.privateKey.trim(),
+          };
+          const problem = await importProblem(pair);
+          if (problem) {
+            skipped.push(`${entry.name} (${problem})`);
+            continue;
+          }
+          addKeyPair(pair);
+          count++;
+        }
+        if (count > 0) success(`Imported ${count} key ${count === 1 ? "pair" : "pairs"}`);
+        if (skipped.length > 0) showError(`Skipped invalid key pairs: ${skipped.join("; ")}`);
+      }
     } catch (err) {
       showError(err instanceof Error ? err.message : "Error importing key pair");
     }
 
     // Reset the input
-    event.target.value = "";
+    input.value = "";
   };
 
   return (
@@ -257,14 +359,27 @@ const Keys = () => {
                       <p>Upload a ZIP file containing:</p>
                       <ul className="list-disc list-inside mt-1">
                         <li>public_key.pem</li>
-                        <li>private_key.pem</li>
+                        <li>private_key.pem (optional: verify-only without it)</li>
                       </ul>
                       <p>The key pair name will be taken from the ZIP filename.</p>
+                      <p className="mt-1">
+                        A bundle with one folder per key pair imports all of them.
+                      </p>
                     </div>
                   </div>
                 </TooltipContent>
               </Tooltip>
             </TooltipProvider>
+            <Button
+              type="button"
+              variant="outline"
+              aria-label="Export all key pairs to ZIP"
+              disabled={keyPairs.length === 0}
+              onClick={handleExportAll}
+            >
+              <Package className="h-4 w-4" aria-hidden="true" />
+              Export all
+            </Button>
             <Button ref={newButtonRef} onClick={startAdding} disabled={isAddingNew}>
               <Plus className="h-4 w-4" aria-hidden="true" />
               New key pair
@@ -317,6 +432,12 @@ const Keys = () => {
                 onSave={handleSave}
                 onCancel={closeCreateForm}
                 onGenerateKeys={handleGenerateKeys}
+                verifyOnly={createVerifyOnly}
+                onVerifyOnlyChange={(value) => {
+                  setCreateVerifyOnly(value);
+                  setCreateErrors((prev) => ({ ...prev, privateKey: undefined }));
+                }}
+                onDeriveError={showError}
               />
             </CardContent>
           </Card>
@@ -329,6 +450,7 @@ const Keys = () => {
                 const isEditing = editingId === pair.id;
                 const isOpen = expandedId === pair.id || isEditing;
                 const panelId = `key-details-${pair.id}`;
+                const verifyOnly = isVerifyOnlyKeyPair(pair);
                 const detectedAlg = detectKeyPairAlgorithm(pair);
                 const algInfo = detectedAlg ? ALGORITHM_INFO[detectedAlg] : null;
                 return (
@@ -365,6 +487,7 @@ const Keys = () => {
                             {detectedAlg}
                           </span>
                         )}
+                        {verifyOnly && <VerifyOnlyBadge />}
 
                         <div className="flex shrink-0 gap-1">
                           <Tooltip delayDuration={0}>
@@ -409,6 +532,7 @@ const Keys = () => {
                             aria-pressed={isEditing}
                             onClick={() => {
                               setEditErrors({});
+                              setEditVerifyOnly(isVerifyOnlyKeyPair(pair));
                               toggleEdit(pair);
                             }}
                           >
@@ -435,6 +559,12 @@ const Keys = () => {
                               }}
                               onSave={handleUpdateKey}
                               onCancel={() => closeEditForm(pair.id)}
+                              verifyOnly={editVerifyOnly}
+                              onVerifyOnlyChange={(value) => {
+                                setEditVerifyOnly(value);
+                                setEditErrors((prev) => ({ ...prev, privateKey: undefined }));
+                              }}
+                              onDeriveError={showError}
                             />
                           ) : (
                             <>
@@ -446,6 +576,7 @@ const Keys = () => {
                                   · {algInfo.family} · {algInfo.standard} · {algInfo.securityLevel}
                                 </p>
                               )}
+                              <KeyFingerprint publicKey={pair.publicKey} />
                               <div className="mb-12">
                                 <KeyDisplay
                                   label="Public Key (PEM)"
@@ -453,11 +584,17 @@ const Keys = () => {
                                   value={pair.publicKey}
                                 />
                               </div>
-                              <KeyDisplay
-                                label="Private Key (PEM)"
-                                kind="private"
-                                value={pair.privateKey}
-                              />
+                              {verifyOnly ? (
+                                <p className="text-sm text-muted-foreground">
+                                  Verify-only key: no private key is stored, so it cannot sign.
+                                </p>
+                              ) : (
+                                <KeyDisplay
+                                  label="Private Key (PEM)"
+                                  kind="private"
+                                  value={pair.privateKey}
+                                />
+                              )}
                             </>
                           )}
                         </CardContent>

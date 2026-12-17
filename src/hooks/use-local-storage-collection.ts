@@ -16,6 +16,8 @@ export interface UseLocalStorageCollectionOptions<T extends StorableItem> {
   entityName: string;
   /** Default items to initialize with if storage is empty */
   defaultItems?: T[];
+  /** When true, an explicitly stored empty array `[]` stays empty instead of re-seeding defaults. */
+  seedOnce?: boolean;
 }
 
 export interface UseLocalStorageCollectionReturn<T extends StorableItem> {
@@ -48,7 +50,7 @@ export interface UseLocalStorageCollectionReturn<T extends StorableItem> {
 export function useLocalStorageCollection<T extends StorableItem>(
   options: UseLocalStorageCollectionOptions<T>,
 ): UseLocalStorageCollectionReturn<T> {
-  const { storageKey, entityName, defaultItems = [] } = options;
+  const { storageKey, entityName, defaultItems = [], seedOnce = false } = options;
 
   const [items, setItems] = useState<T[]>([]);
   const [isLoading, setIsLoading] = useState(true);
@@ -62,9 +64,9 @@ export function useLocalStorageCollection<T extends StorableItem>(
     const defaults = defaultItemsRef.current;
     try {
       const saved = localStorage.getItem(storageKey);
-      if (saved) {
+      if (saved !== null) {
         const parsed = JSON.parse(saved);
-        if (Array.isArray(parsed) && parsed.length > 0) {
+        if (Array.isArray(parsed) && (parsed.length > 0 || seedOnce)) {
           setItems(parsed);
         } else if (defaults.length > 0) {
           setItems(defaults);
@@ -82,7 +84,7 @@ export function useLocalStorageCollection<T extends StorableItem>(
     } finally {
       setIsLoading(false);
     }
-  }, [storageKey, entityName]);
+  }, [storageKey, entityName, seedOnce]);
 
   const persist = useCallback(
     (newItems: T[]) => {

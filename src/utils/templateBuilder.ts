@@ -47,6 +47,7 @@ const STANDARD_TOP_KEYS = new Set([
   "sub",
   "iat",
   "exp",
+  "nbf",
   "jti",
   "licensor",
   "licensee",
@@ -118,18 +119,41 @@ export const editionLabelFor = (editionId: string): string => {
   return trimmed ? trimmed[0].toUpperCase() + trimmed.slice(1) : "";
 };
 
+export interface BuildTemplatePayloadOptions {
+  now?: Date;
+  jti?: string;
+  /** Original payload when editing an existing template: unedited nested claims are preserved. */
+  basePayload?: Record<string, unknown>;
+  /** Keep original `iat`/`exp` from `basePayload` until the user changes expiry settings. */
+  preserveDates?: boolean;
+}
+
+const cloneObject = (val: unknown): Record<string, unknown> =>
+  val && typeof val === "object" && !Array.isArray(val)
+    ? (structuredClone(val) as Record<string, unknown>)
+    : {};
+
 /** Builds a Beshu activation key JWT payload from structured template fields. */
 export const buildTemplatePayload = (
   fields: TemplateDraftFields,
-  options: { now?: Date; jti?: string } = {},
+  options: BuildTemplatePayloadOptions = {},
 ): jose.JWTPayload => {
   const now = options.now ?? new Date();
   const nowSec = toEpochSeconds(now);
   const DAY = 86_400;
+  const base = options.basePayload ? cloneObject(options.basePayload) : undefined;
 
   let iat: number;
   let exp: number;
-  if (fields.keepExpired) {
+  if (
+    options.preserveDates &&
+    base &&
+    typeof base.iat === "number" &&
+    typeof base.exp === "number"
+  ) {
+    iat = base.iat;
+    exp = base.exp;
+  } else if (fields.keepExpired) {
     // Keep expired templates safely in the past while preserving iat < exp.
     exp = nowSec - DAY;
     iat = exp - 3600;
@@ -146,35 +170,53 @@ export const buildTemplatePayload = (
   const editionName = fields.editionName.trim() || editionLabelFor(edition);
   const clusterUuid = fields.clusterUuid.trim() || "*";
 
+  // Preserve original array `aud` if the first entry was not modified.
+  let audValue: unknown = product || undefined;
+  if (
+    base &&
+    Array.isArray(base.aud) &&
+    typeof base.aud[0] === "string" &&
+    base.aud[0] === product
+  ) {
+    audValue = structuredClone(base.aud);
+  }
+
+  const existingJti = base && typeof base.jti === "string" ? base.jti : undefined;
   const payload: Record<string, unknown> = {
     ...(issuerUrl ? { iss: issuerUrl } : {}),
-    ...(product ? { aud: product } : {}),
+    ...(audValue !== undefined ? { aud: audValue } : {}),
     ...(subject ? { sub: subject } : {}),
     iat,
     exp,
-    jti: options.jti ?? `${slugify(product)}_lic_${crypto.randomUUID()}`,
+    ...(base && typeof base.nbf === "number" ? { nbf: base.nbf } : {}),
+    jti: options.jti ?? existingJti ?? `${slugify(product)}_lic_${crypto.randomUUID()}`,
   };
 
-  const licensor: Record<string, unknown> = {};
+  // Preserve extra nested fields from basePayload (e.g. licensor.contact, licensee.address).
+  const licensor = cloneObject(base?.licensor);
   if (fields.licensorName.trim()) licensor.name = fields.licensorName.trim();
+  else delete licensor.name;
   if (fields.licensorIssuer.trim()) licensor.issuer = fields.licensorIssuer.trim();
+  else delete licensor.issuer;
   if (Object.keys(licensor).length > 0) payload.licensor = licensor;
 
-  const licensee: Record<string, unknown> = {};
+  const licensee = cloneObject(base?.licensee);
   if (fields.licenseeName.trim()) licensee.name = fields.licenseeName.trim();
+  else delete licensee.name;
   if (fields.licenseeEmail.trim()) licensee.billing_email = fields.licenseeEmail.trim();
+  else delete licensee.billing_email;
   if (Object.keys(licensee).length > 0) payload.licensee = licensee;
 
-  payload.license = {
-    edition,
-    edition_name: editionName,
-    cluster_uuid: clusterUuid,
-    isTrial: fields.isTrial,
-  };
+  const license = cloneObject(base?.license);
+  license.edition = edition;
+  license.edition_name = editionName;
+  license.cluster_uuid = clusterUuid;
+  license.isTrial = fields.isTrial;
+  payload.license = license;
 
   for (const row of fields.customClaims) {
     const key = row.key.trim();
-    if (!key || FORBIDDEN_KEYS.has(key)) continue;
+    if (!key || FORBIDDEN_KEYS.has(key) || STANDARD_TOP_KEYS.has(key)) continue;
     payload[key] = parseClaimValue(row.value).value;
   }
 
@@ -185,7 +227,11 @@ export const buildTemplatePayload = (
 export const parseJwtToTemplateFields = (
   jwt: string,
   now = new Date(),
-): { fields: TemplateDraftFields; algorithm: SupportedAlgorithm } | null => {
+): {
+  fields: TemplateDraftFields;
+  algorithm: SupportedAlgorithm;
+  basePayload: Record<string, unknown>;
+} | null => {
   try {
     const raw = jose.decodeJwt(jwt) as Record<string, unknown>;
     const headerAlg = jose.decodeProtectedHeader(jwt).alg;
@@ -231,6 +277,7 @@ export const parseJwtToTemplateFields = (
 
     return {
       algorithm,
+      basePayload: raw,
       fields: {
         productName: aud,
         edition,
@@ -269,8 +316,12 @@ export const validateTemplateFields = (fields: TemplateDraftFields): string | nu
   }
   for (const row of fields.customClaims) {
     const key = row.key.trim();
-    if (key && FORBIDDEN_KEYS.has(key)) {
+    if (!key) continue;
+    if (FORBIDDEN_KEYS.has(key)) {
       return `Invalid claim name: ${key}`;
+    }
+    if (STANDARD_TOP_KEYS.has(key)) {
+      return `Claim "${key}" is managed by the form above and cannot be overridden as a custom claim`;
     }
   }
   return null;
@@ -286,9 +337,15 @@ export const buildTemplateJwt = async (
     keyPair?: KeyPair;
     algorithm?: SupportedAlgorithm;
     now?: Date;
+    basePayload?: Record<string, unknown>;
+    preserveDates?: boolean;
   } = {},
 ): Promise<string> => {
-  const payload = buildTemplatePayload(fields, { now: options.now });
+  const payload = buildTemplatePayload(fields, {
+    now: options.now,
+    basePayload: options.basePayload,
+    preserveDates: options.preserveDates,
+  });
   const expDate = typeof payload.exp === "number" ? new Date(payload.exp * 1000) : undefined;
 
   if (options.keyPair) {

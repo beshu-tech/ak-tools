@@ -12,7 +12,7 @@ import {
   signToken,
 } from "../../test/fixtures";
 import type { KeyPair } from "../../types/activationKey";
-import { generateKeyPair, validateJWTSignature } from "../../utils/activationKey";
+import { generateKeyPair, signJWT, validateJWTSignature } from "../../utils/activationKey";
 
 // Monaco cannot run in a DOM emulator: replace it with a plain textarea.
 vi.mock("@monaco-editor/react", () => ({
@@ -690,12 +690,11 @@ describe("ActivationKeyEditor — templates", () => {
   });
 
   it("tells when there are no templates", async () => {
+    // Defaults are seeded only once: a stored empty list stays empty.
     seedTemplates([]);
-    // an empty array is replaced by the built-in default template on load,
-    // so assert on what the user sees: the default example is offered.
     const { user } = renderEditor();
     await user.click(screen.getByRole("button", { name: /use template/i }));
-    expect(await screen.findByText("Anaphora Free Edition")).toBeInTheDocument();
+    expect(await screen.findByText("No templates yet")).toBeInTheDocument();
     expect(screen.getByRole("link", { name: /manage templates/i })).toHaveAttribute(
       "href",
       "/templates",
@@ -991,5 +990,296 @@ describe("ActivationKeyEditor — fresh activation keys & ML-DSA", () => {
     for (const alg of ["ES512", "ML-DSA-44", "ML-DSA-65", "ML-DSA-87"]) {
       expect(screen.getByRole("cell", { name: alg })).toBeInTheDocument();
     }
+  });
+});
+
+describe("ActivationKeyEditor — first run", () => {
+  it("points to the Keys page when no key is stored", () => {
+    renderEditor();
+    const notice = screen.getByTestId("first-run-notice");
+    expect(notice).toHaveTextContent(/no keys stored yet/i);
+    expect(within(notice).getByRole("link", { name: "Keys page" })).toHaveAttribute(
+      "href",
+      "/keys",
+    );
+  });
+
+  it("hides the notice once a key is stored", () => {
+    seedKeyPairs([keyPair]);
+    renderEditor();
+    expect(screen.queryByTestId("first-run-notice")).toBeNull();
+  });
+});
+
+describe("ActivationKeyEditor — auto-match against stored keys", () => {
+  const status = () => document.querySelector("[data-status]") as HTMLElement;
+  const generate = () => screen.getByRole("button", { name: /generate activation key/i });
+
+  it.each([
+    ["2nd", 1],
+    ["3rd", 2],
+  ])("selects the %s stored key when it signed the pasted key", async (_label, index) => {
+    const third = await makeKeyPair("Third key");
+    const keys = [keyPair, otherKey, third];
+    seedKeyPairs(keys);
+    const token = await signToken(keys[index], { sub: "x" }, { exp: FUTURE });
+    const { user } = renderEditor();
+    await pasteToken(user, token);
+    await monaco();
+
+    await waitFor(() => expect(screen.getByRole("combobox")).toHaveTextContent(keys[index].name));
+    await waitFor(() => expect(validationIndicator()).toBe("valid"));
+    expect(screen.getByTestId("matched-key")).toHaveTextContent(`Matched: ${keys[index].name}`);
+    expect(status()).toHaveAttribute("data-status", "up-to-date");
+  });
+
+  it("keeps the selected key and shows no match when no stored key signed it", async () => {
+    seedKeyPairs([keyPair, otherKey]);
+    const foreign = await signToken(await makeKeyPair("Stranger"), { sub: "x" }, { exp: FUTURE });
+    const { user } = renderEditor();
+    await pasteToken(user, foreign);
+    await monaco();
+    await waitFor(() => expect(validationIndicator()).toBe("invalid"));
+    expect(screen.getByRole("combobox")).toHaveTextContent("Signing key");
+    expect(screen.queryByTestId("matched-key")).toBeNull();
+  });
+
+  it("matches a verify-only ML-DSA public key, but cannot sign with it", async () => {
+    const pqKey = await generateKeyPair("ML-DSA-65");
+    const publicOnly: KeyPair = {
+      ...pqKey,
+      id: "pq-public",
+      name: "PQ public",
+      privateKey: "",
+    };
+    seedKeyPairs([keyPair, publicOnly]);
+    const token = await signJWT(
+      { sub: "pq-customer" },
+      "ML-DSA-65",
+      pqKey,
+      new Date(FUTURE * 1000),
+    );
+    const { user } = renderEditor();
+    await pasteToken(user, token);
+    await monaco();
+
+    await waitFor(() =>
+      expect(screen.getByRole("combobox")).toHaveTextContent("PQ public (ML-DSA-65 · Verify only)"),
+    );
+    await waitFor(() => expect(validationIndicator()).toBe("valid"));
+    expect(screen.getByTestId("matched-key")).toHaveTextContent("Matched: PQ public");
+    expect(status()).toHaveAttribute("data-status", "verify-only-key");
+    expect(status()).toHaveTextContent(/verify-only \(no private key\), so it cannot sign/i);
+    expect(within(status()).getByRole("link", { name: /go to keys/i })).toHaveAttribute(
+      "href",
+      "/keys",
+    );
+    expectOff(generate());
+
+    // Edits stay unsignable while the verify-only key is selected.
+    editPayload(await monaco(), { sub: "changed" });
+    expect(status()).toHaveAttribute("data-status", "verify-only-key");
+    const before = currentToken();
+    await user.click(generate());
+    expect(currentToken()).toBe(before);
+  });
+
+  it("labels keys in the signing key list by kind", async () => {
+    const pqKey = await generateKeyPair("ML-DSA-44");
+    seedKeyPairs([keyPair, { ...pqKey, name: "PQ verify", privateKey: "" }]);
+    const { user } = renderEditor();
+    await pasteToken(user, await signToken(keyPair, { sub: "x" }, { exp: FUTURE }));
+    await monaco();
+    await user.click(screen.getByRole("combobox"));
+    expect(await screen.findByRole("option", { name: "Signing key (ES512)" })).toBeInTheDocument();
+    expect(
+      screen.getByRole("option", { name: "PQ verify (ML-DSA-44 · Verify only)" }),
+    ).toBeInTheDocument();
+  });
+});
+
+describe("ActivationKeyEditor — Form view", () => {
+  const modeButton = (name: "JSON" | "Form") => screen.getByRole("button", { name });
+
+  async function openForm() {
+    seedKeyPairs([keyPair]);
+    const token = await signToken(
+      keyPair,
+      {
+        sub: "cust-1",
+        aud: "Anaphora",
+        jti: "anaphora_lic_old",
+        licensee: { name: "Old Name", vat: "IT123" },
+        license: { edition: "pro", cluster_uuid: "*", isTrial: false, seats: 5 },
+        custom: { keep: true, list: [1, 2] },
+      },
+      { iat: NOW - DAY, exp: FUTURE },
+    );
+    const ctx = renderEditor();
+    await pasteToken(ctx.user, token);
+    await monaco();
+    await ctx.user.click(modeButton("Form"));
+    return { ...ctx, token };
+  }
+
+  it("starts in JSON mode and toggles to Form and back", async () => {
+    const { user } = await openForm();
+    expect(modeButton("Form")).toHaveAttribute("aria-pressed", "true");
+    expect(screen.queryByTestId("monaco")).toBeNull();
+    expect(screen.getByLabelText("Product (aud)")).toHaveValue("Anaphora");
+    expect(screen.getByLabelText("Edition (license.edition)")).toHaveValue("pro");
+    expect(screen.getByLabelText("Licensee name (licensee.name)")).toHaveValue("Old Name");
+    expect(screen.getByLabelText("Licence ID (jti)")).toHaveValue("anaphora_lic_old");
+
+    await user.click(modeButton("JSON"));
+    expect(modeButton("JSON")).toHaveAttribute("aria-pressed", "true");
+    expect(await monaco()).toBeInTheDocument();
+  });
+
+  it("edits sync into the JSON without losing other claims, and sign", async () => {
+    const { user } = await openForm();
+    const before = Math.floor(Date.now() / 1000);
+
+    await user.click(
+      within(screen.getByRole("group", { name: "Product presets" })).getByRole("button", {
+        name: "ReadonlyREST",
+      }),
+    );
+    await user.click(
+      within(screen.getByRole("group", { name: "Edition presets" })).getByRole("button", {
+        name: "Enterprise",
+      }),
+    );
+    await user.click(screen.getByLabelText("Trial licence (license.isTrial)"));
+    const name = screen.getByLabelText("Licensee name (licensee.name)");
+    await user.clear(name);
+    await user.type(name, "New Corp");
+    await user.type(screen.getByLabelText("Billing email (licensee.billing_email)"), "b@corp.io");
+    await user.click(screen.getByRole("button", { name: "+1y" }));
+    await user.click(screen.getByRole("button", { name: /new jti/i }));
+
+    expect(screen.getByLabelText("Product (aud)")).toHaveValue("ReadonlyREST");
+    expect(
+      within(screen.getByRole("group", { name: "Edition presets" })).getByRole("button", {
+        name: "Enterprise",
+      }),
+    ).toHaveAttribute("aria-pressed", "true");
+    expect(document.querySelector("[data-status]")).toHaveAttribute("data-status", "edited");
+
+    await user.click(modeButton("JSON"));
+    const json = JSON.parse((await monaco()).value);
+    expect(json).toMatchObject({
+      sub: "cust-1",
+      aud: "ReadonlyREST",
+      iat: NOW - DAY,
+      licensee: { name: "New Corp", vat: "IT123", billing_email: "b@corp.io" },
+      license: {
+        edition: "ent",
+        edition_name: "Enterprise",
+        cluster_uuid: "*",
+        isTrial: true,
+        seats: 5,
+      },
+      custom: { keep: true, list: [1, 2] },
+    });
+    expect(json.jti).toMatch(/^readonlyrest_lic_[0-9a-f-]{36}$/);
+    expect(json.exp).toBeGreaterThanOrEqual(before + 365 * DAY);
+    expect(json.exp).toBeLessThanOrEqual(Math.floor(Date.now() / 1000) + 365 * DAY);
+
+    const signed = await sign(user);
+    expect(decodePayload(signed)).toMatchObject({
+      aud: "ReadonlyREST",
+      custom: { keep: true, list: [1, 2] },
+      jti: json.jti,
+      exp: json.exp,
+    });
+    expect(await verifies(signed, keyPair)).toBe(true);
+  });
+
+  it("removes a claim when its field is emptied", async () => {
+    const { user } = await openForm();
+    await user.clear(screen.getByLabelText("Subject / customer ID (sub)"));
+    await user.click(modeButton("JSON"));
+    expect(JSON.parse((await monaco()).value)).not.toHaveProperty("sub");
+  });
+
+  it("explains invalid JSON in Form mode and offers JSON view and Revert", async () => {
+    seedKeyPairs([keyPair]);
+    const { user } = renderEditor();
+    await pasteToken(user, await signToken(keyPair, { sub: "x" }, { exp: FUTURE }));
+    fireEvent.change(await monaco(), { target: { value: "{ broken" } });
+    await user.click(modeButton("Form"));
+
+    expect(screen.getByTestId("form-invalid-json")).toHaveTextContent(/not a valid JSON object/i);
+    await user.click(
+      within(screen.getByTestId("form-invalid-json")).getByRole("button", {
+        name: "Revert",
+      }),
+    );
+    expect(screen.getByLabelText("Subject / customer ID (sub)")).toHaveValue("x");
+
+    fireEvent.click(modeButton("JSON"));
+    fireEvent.change(await monaco(), { target: { value: "{ broken" } });
+    await user.click(modeButton("Form"));
+    await user.click(screen.getByRole("button", { name: "Open JSON view" }));
+    expect(await monaco()).toHaveValue("{ broken");
+  });
+
+  it("fills a fresh draft from the form and signs it", async () => {
+    seedKeyPairs([keyPair]);
+    const { user } = renderEditor();
+    await user.click(screen.getByRole("button", { name: /new activation key/i }));
+    await monaco();
+    await user.click(modeButton("Form"));
+    await user.click(screen.getByRole("button", { name: "+30d" }));
+    await user.click(screen.getByRole("button", { name: /new jti/i }));
+    expect((screen.getByLabelText("Licence ID (jti)") as HTMLInputElement).value).toMatch(
+      /^anaphora_lic_/,
+    );
+
+    await user.click(screen.getByRole("button", { name: /generate activation key/i }));
+    const signed = await waitFor(() => currentToken());
+    const claims = decodePayload(signed);
+    expect(claims.jti).toMatch(/^anaphora_lic_/);
+    expect(claims.exp! - claims.iat!).toBeGreaterThanOrEqual(30 * DAY - 5);
+  });
+});
+
+describe("ActivationKeyEditor — token inspector", () => {
+  it("shows the token size and, when expanded, the protected header", async () => {
+    seedKeyPairs([keyPair]);
+    const token = await signToken(keyPair, { sub: "x" }, { exp: FUTURE });
+    const { user } = renderEditor();
+    await pasteToken(user, token);
+    await monaco();
+
+    expect(screen.getByTestId("token-size")).toHaveTextContent(
+      `${token.length.toLocaleString("en-US")} chars · ${token.length.toLocaleString("en-US")} B`,
+    );
+    const toggle = screen.getByRole("button", { name: /token details/i });
+    expect(toggle).toHaveAttribute("aria-expanded", "false");
+    expect(screen.queryByTestId("token-header")).toBeNull();
+
+    await user.click(toggle);
+    expect(toggle).toHaveAttribute("aria-expanded", "true");
+    expect(JSON.parse(screen.getByTestId("token-header").textContent!)).toEqual({
+      alg: "ES512",
+      typ: "JWT",
+    });
+    const signature = token.split(".")[2];
+    expect(screen.getByText(`${signature.length} chars`)).toBeInTheDocument();
+  });
+
+  it("shows the ML-DSA header of a post-quantum key", async () => {
+    const pqKey = await generateKeyPair("ML-DSA-44");
+    seedKeyPairs([pqKey]);
+    const token = await signJWT({ sub: "x" }, "ML-DSA-44", pqKey, new Date(FUTURE * 1000));
+    const { user } = renderEditor();
+    await pasteToken(user, token);
+    await monaco();
+    await user.click(screen.getByRole("button", { name: /token details/i }));
+    expect(JSON.parse(screen.getByTestId("token-header").textContent!)).toMatchObject({
+      alg: "ML-DSA-44",
+    });
   });
 });
