@@ -185,9 +185,18 @@ describe("Templates page structure", () => {
     expect(violations()).toEqual([]);
   });
 
+  it("new form with template builder, org details, and custom claim", async () => {
+    const { user } = templatesPage();
+    await user.click(screen.getByRole("button", { name: /New Template/ }));
+    await user.click(screen.getByRole("button", { name: /Issuer, licensor/ }));
+    await user.click(screen.getByRole("button", { name: /Add claim/ }));
+    expect(violations()).toEqual([]);
+  });
+
   it("new form with an invalid activation key", async () => {
     const { user } = templatesPage();
     await user.click(screen.getByRole("button", { name: /New Template/ }));
+    await user.click(screen.getByRole("button", { name: "Paste JWT" }));
     await user.type(screen.getByLabelText("Name"), "X");
     await user.click(screen.getByLabelText("Activation Key"));
     await user.paste("only.two");
@@ -196,12 +205,14 @@ describe("Templates page structure", () => {
     expect(violations()).toEqual([]);
   });
 
-  it("editing a template", async () => {
+  it("editing a template (raw JWT and claims builder)", async () => {
     seedTemplates([
       { id: "1", name: "Alpha", description: "first", activationKey: activeKey, createdAt: "" },
     ]);
     const { user } = templatesPage();
     await user.click(screen.getByRole("button", { name: "Edit template Alpha" }));
+    expect(violations()).toEqual([]);
+    await user.click(screen.getByRole("button", { name: "Edit claims" }));
     expect(violations()).toEqual([]);
   });
 });

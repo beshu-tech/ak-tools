@@ -1,11 +1,19 @@
+import * as jose from "jose";
 import { act, screen, waitFor, within } from "@testing-library/react";
 import { beforeAll, describe, expect, it, vi } from "vite-plus/test";
 import { Route, Routes, useLocation } from "react-router-dom";
 import Templates, { PENDING_TEMPLATE_KEY } from "./Templates";
-import { fakeToken, makeKeyPair, seedTemplates, signToken } from "../../test/fixtures";
+import {
+  fakeToken,
+  makeKeyPair,
+  seedKeyPairs,
+  seedTemplates,
+  signToken,
+} from "../../test/fixtures";
 import { renderApp } from "../../test/render";
 import type { KeyPair } from "../../types/activationKey";
 import type { AkTemplate } from "../../hooks/use-templates";
+import { generateKeyPair, validateJWTSignature } from "../../utils/activationKey";
 
 const DEFAULT_ID = "default-anaphora-free";
 
@@ -62,6 +70,11 @@ const renderTemplates = () =>
 
 const openNewForm = async (user: ReturnType<typeof renderApp>["user"]) =>
   user.click(screen.getByRole("button", { name: /New Template/ }));
+
+const openPasteForm = async (user: ReturnType<typeof renderApp>["user"]) => {
+  await openNewForm(user);
+  await user.click(screen.getByRole("button", { name: "Paste JWT" }));
+};
 
 const paste = async (user: ReturnType<typeof renderApp>["user"], el: HTMLElement, text: string) => {
   await user.click(el);
@@ -140,7 +153,7 @@ describe("Templates page", () => {
     it("requires a name", async () => {
       seedTemplates([tpl("1", "Mine", activeKey)]);
       const { user } = renderTemplates();
-      await openNewForm(user);
+      await openPasteForm(user);
       await paste(user, screen.getByLabelText("Activation Key"), activeKey);
       await user.click(screen.getByRole("button", { name: "Create Template" }));
 
@@ -151,7 +164,7 @@ describe("Templates page", () => {
     it("rejects an empty activation key with a verbose message", async () => {
       seedTemplates([tpl("1", "Mine", activeKey)]);
       const { user } = renderTemplates();
-      await openNewForm(user);
+      await openPasteForm(user);
       await user.type(screen.getByLabelText("Name"), "New");
       await user.click(screen.getByRole("button", { name: "Create Template" }));
 
@@ -204,7 +217,7 @@ describe("Templates page", () => {
     ])("explains why an AK is invalid: %s", async (_label, ak, message, details) => {
       seedTemplates([tpl("1", "Mine", activeKey)]);
       const { user } = renderTemplates();
-      await openNewForm(user);
+      await openPasteForm(user);
       await user.type(screen.getByLabelText("Name"), "New");
       await paste(user, screen.getByLabelText("Activation Key"), ak);
       await user.click(screen.getByRole("button", { name: "Create Template" }));
@@ -217,7 +230,7 @@ describe("Templates page", () => {
 
     it("validates on blur and re-validates live once touched", async () => {
       const { user } = renderTemplates();
-      await openNewForm(user);
+      await openPasteForm(user);
       const ak = screen.getByLabelText("Activation Key");
       await paste(user, ak, "only.two");
       await user.tab(); // blur
@@ -233,7 +246,7 @@ describe("Templates page", () => {
     it("saves a valid template trimmed, persists it and resets the form", async () => {
       const { user } = renderTemplates();
       await screen.findByText("Anaphora Free Edition");
-      await openNewForm(user);
+      await openPasteForm(user);
       await user.type(screen.getByLabelText("Name"), "  Enterprise  ");
       await user.type(screen.getByLabelText(/Description/), "  big customer ");
       await paste(user, screen.getByLabelText("Activation Key"), `  ${activeKey}\n`);
@@ -249,9 +262,94 @@ describe("Templates page", () => {
       expect(stored()).toHaveLength(2);
 
       // reopening the form shows empty fields
-      await openNewForm(user);
+      await openPasteForm(user);
       expect(screen.getByLabelText("Name")).toHaveValue("");
       expect(screen.getByLabelText("Activation Key")).toHaveValue("");
+    });
+  });
+
+  describe("build from claims", () => {
+    it("builds and signs a template with product name, edition, custom claims and ML-DSA key", async () => {
+      const pqKey = await generateKeyPair("ML-DSA-65");
+      pqKey.name = "PQ Template Key";
+      seedKeyPairs([pqKey]);
+      const { user } = renderTemplates();
+
+      await openNewForm(user);
+      await user.type(screen.getByLabelText("Name"), "ROR Enterprise PQ");
+      await user.click(screen.getByRole("button", { name: "ReadonlyREST" }));
+      await user.click(screen.getByRole("combobox", { name: "Edition" }));
+      await user.click(await screen.findByRole("option", { name: /Enterprise/ }));
+      await user.click(screen.getByLabelText("Trial"));
+
+      await user.click(screen.getByRole("button", { name: /Add claim/ }));
+      await user.type(screen.getByLabelText("Claim 1 name"), "max_nodes");
+      await user.type(screen.getByLabelText("Claim 1 value"), "16");
+
+      await user.click(screen.getByRole("button", { name: "Create Template" }));
+      expect(await screen.findByText("Template created")).toBeInTheDocument();
+
+      const saved = stored().find((t) => t.name === "ROR Enterprise PQ")!;
+      expect(jose.decodeProtectedHeader(saved.activationKey).alg).toBe("ML-DSA-65");
+      expect(jose.decodeJwt(saved.activationKey)).toMatchObject({
+        aud: "ReadonlyREST",
+        max_nodes: 16,
+        license: { edition: "ent", edition_name: "Enterprise", isTrial: true },
+      });
+      // Expired by default (valid signature, expired timestamp)
+      const check = await validateJWTSignature(saved.activationKey, pqKey);
+      expect(check.errors?.expired).toBe(true);
+      expect(check.errors?.signature).toBe(false);
+    });
+
+    it("builds an unsigned draft template when no signing keys exist", async () => {
+      const { user } = renderTemplates();
+      await openNewForm(user);
+      await user.type(screen.getByLabelText("Name"), "Custom Product Draft");
+      const product = screen.getByLabelText("Product name (aud)");
+      await user.clear(product);
+      await user.type(product, "CustomApp");
+      await user.click(screen.getByRole("button", { name: "Create Template" }));
+
+      expect(await screen.findByText("Template created")).toBeInTheDocument();
+      const saved = stored().find((t) => t.name === "Custom Product Draft")!;
+      expect(jose.decodeProtectedHeader(saved.activationKey).alg).toBe("ML-DSA-65");
+      expect(jose.decodeJwt(saved.activationKey).aud).toBe("CustomApp");
+    });
+
+    it("rejects building a template without a product name", async () => {
+      seedTemplates([tpl("1", "Mine", activeKey)]);
+      const { user } = renderTemplates();
+      await openNewForm(user);
+      await user.type(screen.getByLabelText("Name"), "No Product");
+      await user.clear(screen.getByLabelText("Product name (aud)"));
+      await user.click(screen.getByRole("button", { name: "Create Template" }));
+
+      expect((await screen.findAllByText("Product name is required")).length).toBeGreaterThan(0);
+      expect(stored()).toHaveLength(1);
+    });
+
+    it("edits an existing template visually via Edit claims", async () => {
+      seedTemplates([tpl("1", "Alpha", activeKey, "first")]);
+      const { user } = renderTemplates();
+      await user.click(edit("Alpha"));
+      await user.click(screen.getByRole("button", { name: "Edit claims" }));
+
+      const product = screen.getByLabelText("Product name (aud)");
+      await user.clear(product);
+      await user.type(product, "ReadonlyREST");
+      await user.click(screen.getByRole("button", { name: /Add claim/ }));
+      await user.type(screen.getByLabelText("Claim 1 name"), "seat_limit");
+      await user.type(screen.getByLabelText("Claim 1 value"), "25");
+
+      await user.click(screen.getByRole("button", { name: "Save Changes" }));
+      expect(await screen.findByText("Template updated")).toBeInTheDocument();
+
+      const updated = stored().find((t) => t.id === "1")!;
+      expect(jose.decodeJwt(updated.activationKey)).toMatchObject({
+        aud: "ReadonlyREST",
+        seat_limit: 25,
+      });
     });
   });
 
@@ -493,9 +591,12 @@ describe("Templates page accessibility", () => {
       const { user } = renderTemplates();
       await openNewForm(user);
       expect(screen.getByLabelText("Name")).toBeRequired();
-      expect(screen.getByLabelText("Activation Key")).toBeRequired();
+      expect(screen.getByLabelText("Product name (aud)")).toBeRequired();
       expect(screen.getByLabelText(/Description/)).not.toBeRequired();
       expect(screen.getByLabelText("Name")).toHaveAttribute("autocomplete", "off");
+
+      await user.click(screen.getByRole("button", { name: "Paste JWT" }));
+      expect(screen.getByLabelText("Activation Key")).toBeRequired();
       expect(screen.getByLabelText("Activation Key")).toHaveAttribute("autocomplete", "off");
     });
 
@@ -512,7 +613,7 @@ describe("Templates page accessibility", () => {
 
     it("wires the activation key error with aria-invalid and aria-describedby (new form)", async () => {
       const { user } = renderTemplates();
-      await openNewForm(user);
+      await openPasteForm(user);
       const ak = screen.getByLabelText("Activation Key");
       expect(ak).not.toHaveAttribute("aria-invalid");
 
@@ -589,7 +690,7 @@ describe("Templates page accessibility", () => {
       await user.click(screen.getByRole("button", { name: "Cancel" }));
       expect(screen.getByRole("button", { name: /New Template/ })).toHaveFocus();
 
-      await openNewForm(user);
+      await openPasteForm(user);
       await user.type(screen.getByLabelText("Name"), "Gamma");
       await paste(user, screen.getByLabelText("Activation Key"), activeKey);
       await user.click(screen.getByRole("button", { name: "Create Template" }));

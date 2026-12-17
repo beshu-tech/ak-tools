@@ -18,14 +18,24 @@ import {
   Info,
 } from "lucide-react";
 import { useTemplates, AkTemplate } from "../../hooks/use-templates";
+import { useKeyPairs } from "../../hooks/use-key-pairs";
 import { useToast } from "../../hooks/use-toast";
 import { useConfirmedDelete } from "../../hooks/use-confirmed-delete";
 import { useCrudState } from "../../hooks/use-crud-state";
+import type { SupportedAlgorithm } from "../../types/activationKey";
 import {
   getJwtMetadata,
   validateActivationKeyFormat,
   AkValidationResult,
 } from "../../utils/activationKey";
+import {
+  buildTemplateJwt,
+  createDefaultTemplateFields,
+  parseJwtToTemplateFields,
+  validateTemplateFields,
+  type TemplateDraftFields,
+} from "../../utils/templateBuilder";
+import { TemplateBuilder, UNSIGNED_KEY_VALUE } from "../templates/TemplateBuilder";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "../ui/tooltip";
 
 // Key for storing template to load in editor
@@ -42,9 +52,12 @@ interface ValidationState {
   touched: boolean;
 }
 
+type TemplateInputMode = "build" | "paste";
+
 const Templates = () => {
   const navigate = useNavigate();
   const { templates, addTemplate, updateTemplate, deleteTemplate } = useTemplates();
+  const { keyPairs, getKeyPairById } = useKeyPairs();
   const { success, error: showError } = useToast();
 
   const {
@@ -63,6 +76,17 @@ const Templates = () => {
   });
 
   const [copiedId, setCopiedId] = useState<string | null>(null);
+  const [newMode, setNewMode] = useState<TemplateInputMode>("build");
+  const [newFields, setNewFields] = useState<TemplateDraftFields>(createDefaultTemplateFields);
+  const [newSelectedKeyId, setNewSelectedKeyId] = useState<string>(UNSIGNED_KEY_VALUE);
+  const [newAlgorithm, setNewAlgorithm] = useState<SupportedAlgorithm>("ML-DSA-65");
+  const [newBuilderError, setNewBuilderError] = useState<string | null>(null);
+
+  const [editMode, setEditMode] = useState<TemplateInputMode>("paste");
+  const [editFields, setEditFields] = useState<TemplateDraftFields>(createDefaultTemplateFields);
+  const [editSelectedKeyId, setEditSelectedKeyId] = useState<string>(UNSIGNED_KEY_VALUE);
+  const [editAlgorithm, setEditAlgorithm] = useState<SupportedAlgorithm>("ML-DSA-65");
+  const [editBuilderError, setEditBuilderError] = useState<string | null>(null);
 
   // Focus targets. A handler asks for a focus move; it runs after the next render,
   // when the target exists (or is enabled again).
@@ -91,8 +115,21 @@ const Templates = () => {
     touched: false,
   });
 
+  const openNewTemplate = () => {
+    setNewMode("build");
+    setNewFields(createDefaultTemplateFields());
+    setNewSelectedKeyId(keyPairs[0]?.id ?? UNSIGNED_KEY_VALUE);
+    setNewAlgorithm("ML-DSA-65");
+    setNewBuilderError(null);
+    setNewAkValidation({ error: null, touched: false });
+    startAdding();
+  };
+
   const resetNewTemplate = () => {
     resetNew();
+    setNewMode("build");
+    setNewFields(createDefaultTemplateFields());
+    setNewBuilderError(null);
     setNewAkValidation({ error: null, touched: false });
     focusRequest.current = () => newButtonRef.current?.focus();
   };
@@ -105,29 +142,54 @@ const Templates = () => {
     return { nameError, akValidation };
   };
 
-  const handleSave = () => {
-    const { nameError, akValidation } = validateTemplate(newTemplate);
-
+  const handleSave = async () => {
+    const nameError = !newTemplate.name.trim() ? "Name is required" : null;
     if (nameError) {
       showError(nameError);
       return;
     }
 
-    if (!akValidation || !akValidation.isValid) {
-      setNewAkValidation({ error: akValidation, touched: true });
-      if (akValidation && !akValidation.isValid) {
-        showError(
-          `${akValidation.message}${akValidation.details ? `: ${akValidation.details}` : ""}`,
-        );
+    let activationKey = newTemplate.activationKey.trim();
+
+    if (newMode === "build") {
+      const fieldsError = validateTemplateFields(newFields);
+      if (fieldsError) {
+        setNewBuilderError(fieldsError);
+        showError(fieldsError);
+        return;
       }
-      return;
+      setNewBuilderError(null);
+      try {
+        const keyPair =
+          newSelectedKeyId === UNSIGNED_KEY_VALUE ? undefined : getKeyPairById(newSelectedKeyId);
+        activationKey = await buildTemplateJwt(newFields, {
+          keyPair,
+          algorithm: newAlgorithm,
+        });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : "Failed to build template JWT";
+        setNewBuilderError(msg);
+        showError(msg);
+        return;
+      }
+    } else {
+      const { akValidation } = validateTemplate(newTemplate);
+      if (!akValidation || !akValidation.isValid) {
+        setNewAkValidation({ error: akValidation, touched: true });
+        if (akValidation && !akValidation.isValid) {
+          showError(
+            `${akValidation.message}${akValidation.details ? `: ${akValidation.details}` : ""}`,
+          );
+        }
+        return;
+      }
     }
 
     try {
       addTemplate({
         name: newTemplate.name.trim(),
         description: newTemplate.description?.trim(),
-        activationKey: newTemplate.activationKey.trim(),
+        activationKey,
       });
       success("Template created");
       resetNewTemplate();
@@ -138,6 +200,8 @@ const Templates = () => {
 
   const handleCancelEditingState = () => {
     cancelEditing();
+    setEditMode("paste");
+    setEditBuilderError(null);
     setEditAkValidation({ error: null, touched: false });
   };
 
@@ -162,6 +226,12 @@ const Templates = () => {
 
   const handleToggleEdit = (template: AkTemplate) => {
     toggleEdit(template);
+    setEditMode("paste");
+    const parsed = parseJwtToTemplateFields(template.activationKey);
+    setEditFields(parsed?.fields ?? createDefaultTemplateFields());
+    setEditAlgorithm(parsed?.algorithm ?? "ML-DSA-65");
+    setEditSelectedKeyId(keyPairs[0]?.id ?? UNSIGNED_KEY_VALUE);
+    setEditBuilderError(null);
     setEditAkValidation({ error: null, touched: false });
   };
 
@@ -171,30 +241,55 @@ const Templates = () => {
     focusRequest.current = () => editRefs.current.get(id)?.focus();
   };
 
-  const handleUpdateTemplate = () => {
+  const handleUpdateTemplate = async () => {
     if (!editingTemplate) return;
 
-    const { nameError, akValidation } = validateTemplate(editingTemplate);
-
+    const nameError = !editingTemplate.name.trim() ? "Name is required" : null;
     if (nameError) {
       showError(nameError);
       return;
     }
 
-    if (!akValidation || !akValidation.isValid) {
-      setEditAkValidation({ error: akValidation, touched: true });
-      if (akValidation && !akValidation.isValid) {
-        showError(
-          `${akValidation.message}${akValidation.details ? `: ${akValidation.details}` : ""}`,
-        );
+    let activationKey = editingTemplate.activationKey.trim();
+
+    if (editMode === "build") {
+      const fieldsError = validateTemplateFields(editFields);
+      if (fieldsError) {
+        setEditBuilderError(fieldsError);
+        showError(fieldsError);
+        return;
       }
-      return;
+      setEditBuilderError(null);
+      try {
+        const keyPair =
+          editSelectedKeyId === UNSIGNED_KEY_VALUE ? undefined : getKeyPairById(editSelectedKeyId);
+        activationKey = await buildTemplateJwt(editFields, {
+          keyPair,
+          algorithm: editAlgorithm,
+        });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : "Failed to build template JWT";
+        setEditBuilderError(msg);
+        showError(msg);
+        return;
+      }
+    } else {
+      const { akValidation } = validateTemplate(editingTemplate);
+      if (!akValidation || !akValidation.isValid) {
+        setEditAkValidation({ error: akValidation, touched: true });
+        if (akValidation && !akValidation.isValid) {
+          showError(
+            `${akValidation.message}${akValidation.details ? `: ${akValidation.details}` : ""}`,
+          );
+        }
+        return;
+      }
     }
 
     updateTemplate(editingTemplate.id, {
       name: editingTemplate.name.trim(),
       description: editingTemplate.description?.trim(),
-      activationKey: editingTemplate.activationKey.trim(),
+      activationKey,
     });
     success("Template updated");
     handleCancelEditing(editingTemplate.id);
@@ -272,7 +367,7 @@ const Templates = () => {
           actions={
             <Button
               ref={newButtonRef}
-              onClick={startAdding}
+              onClick={openNewTemplate}
               disabled={isAddingNew}
               className="gap-2"
             >
@@ -283,9 +378,10 @@ const Templates = () => {
         />
 
         <p className="-mt-4 mb-6 max-w-3xl text-sm leading-relaxed text-muted-foreground">
-          Templates save sample activation keys locally in your browser so you can open one in the
-          Editor, adjust claims or dates, and sign it with any ES512 or ML-DSA key. Keep templates
-          expired so a saved draft cannot be distributed as an active licence by mistake.
+          Build reusable activation key templates from product name, edition, and custom claims, or
+          paste an existing JWT. Templates stay in your browser so you can open one in the Editor,
+          adjust claims or dates, and sign it with any ES512 or ML-DSA key. Keep templates expired
+          so a saved draft cannot be distributed as an active licence by mistake.
         </p>
 
         {/* Add New Template Form */}
@@ -322,38 +418,79 @@ const Templates = () => {
                 </div>
               </div>
 
-              <div className="space-y-2">
-                <Label htmlFor="activationKey">Activation Key</Label>
-                <Textarea
-                  id="activationKey"
-                  value={newTemplate.activationKey}
-                  onChange={(e) => {
-                    setNewTemplate({ ...newTemplate, activationKey: e.target.value });
-                    if (newAkValidation.touched) {
-                      setNewAkValidation({
-                        error: validateActivationKeyFormat(e.target.value),
-                        touched: true,
-                      });
-                    }
-                  }}
-                  onBlur={() => {
-                    if (newTemplate.activationKey.trim()) {
-                      setNewAkValidation({
-                        error: validateActivationKeyFormat(newTemplate.activationKey),
-                        touched: true,
-                      });
-                    }
-                  }}
-                  placeholder="Paste activation key..."
-                  required
-                  autoComplete="off"
-                  spellCheck={false}
-                  aria-invalid={hasAkError(newAkValidation) || undefined}
-                  aria-describedby={hasAkError(newAkValidation) ? "new-ak-error" : undefined}
-                  className={`font-mono text-xs h-24 resize-none ${hasAkError(newAkValidation) ? "border-destructive focus-visible:ring-destructive" : ""}`}
-                />
-                {renderValidationError(newAkValidation, "new-ak-error")}
+              <div
+                role="group"
+                aria-label="Template input mode"
+                className="inline-flex rounded-md border bg-muted/40 p-0.5"
+              >
+                <Button
+                  type="button"
+                  size="sm"
+                  variant={newMode === "build" ? "default" : "ghost"}
+                  aria-pressed={newMode === "build"}
+                  onClick={() => setNewMode("build")}
+                >
+                  Build from claims
+                </Button>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant={newMode === "paste" ? "default" : "ghost"}
+                  aria-pressed={newMode === "paste"}
+                  onClick={() => setNewMode("paste")}
+                >
+                  Paste JWT
+                </Button>
               </div>
+
+              {newMode === "build" ? (
+                <TemplateBuilder
+                  fields={newFields}
+                  onChange={(next) => {
+                    setNewFields(next);
+                    if (newBuilderError) setNewBuilderError(null);
+                  }}
+                  keyPairs={keyPairs}
+                  selectedKeyId={newSelectedKeyId}
+                  onSelectedKeyChange={setNewSelectedKeyId}
+                  algorithm={newAlgorithm}
+                  onAlgorithmChange={setNewAlgorithm}
+                  error={newBuilderError}
+                />
+              ) : (
+                <div className="space-y-2">
+                  <Label htmlFor="activationKey">Activation Key</Label>
+                  <Textarea
+                    id="activationKey"
+                    value={newTemplate.activationKey}
+                    onChange={(e) => {
+                      setNewTemplate({ ...newTemplate, activationKey: e.target.value });
+                      if (newAkValidation.touched) {
+                        setNewAkValidation({
+                          error: validateActivationKeyFormat(e.target.value),
+                          touched: true,
+                        });
+                      }
+                    }}
+                    onBlur={() => {
+                      if (newTemplate.activationKey.trim()) {
+                        setNewAkValidation({
+                          error: validateActivationKeyFormat(newTemplate.activationKey),
+                          touched: true,
+                        });
+                      }
+                    }}
+                    placeholder="Paste activation key..."
+                    required
+                    autoComplete="off"
+                    spellCheck={false}
+                    aria-invalid={hasAkError(newAkValidation) || undefined}
+                    aria-describedby={hasAkError(newAkValidation) ? "new-ak-error" : undefined}
+                    className={`font-mono text-xs h-24 resize-none ${hasAkError(newAkValidation) ? "border-destructive focus-visible:ring-destructive" : ""}`}
+                  />
+                  {renderValidationError(newAkValidation, "new-ak-error")}
+                </div>
+              )}
 
               <div className="flex justify-end gap-2 pt-2">
                 <Button variant="ghost" onClick={resetNewTemplate}>
@@ -414,48 +551,100 @@ const Templates = () => {
                             </div>
                           </div>
 
-                          <div className="space-y-2">
-                            <Label htmlFor={`edit-ak-${template.id}`}>Activation Key</Label>
-                            <Textarea
-                              id={`edit-ak-${template.id}`}
-                              value={editingTemplate?.activationKey || ""}
-                              onChange={(e) => {
-                                setEditingTemplate((prev) =>
-                                  prev ? { ...prev, activationKey: e.target.value } : null,
-                                );
-                                if (editAkValidation.touched) {
-                                  setEditAkValidation({
-                                    error: validateActivationKeyFormat(e.target.value),
-                                    touched: true,
-                                  });
+                          <div
+                            role="group"
+                            aria-label="Edit template mode"
+                            className="inline-flex rounded-md border bg-muted/40 p-0.5"
+                          >
+                            <Button
+                              type="button"
+                              size="sm"
+                              variant={editMode === "paste" ? "default" : "ghost"}
+                              aria-pressed={editMode === "paste"}
+                              onClick={() => setEditMode("paste")}
+                            >
+                              Raw JWT
+                            </Button>
+                            <Button
+                              type="button"
+                              size="sm"
+                              variant={editMode === "build" ? "default" : "ghost"}
+                              aria-pressed={editMode === "build"}
+                              onClick={() => {
+                                if (editingTemplate) {
+                                  const parsed = parseJwtToTemplateFields(
+                                    editingTemplate.activationKey,
+                                  );
+                                  if (parsed) {
+                                    setEditFields(parsed.fields);
+                                    setEditAlgorithm(parsed.algorithm);
+                                  }
                                 }
+                                setEditMode("build");
                               }}
-                              onBlur={() => {
-                                if (editingTemplate?.activationKey.trim()) {
-                                  setEditAkValidation({
-                                    error: validateActivationKeyFormat(
-                                      editingTemplate.activationKey,
-                                    ),
-                                    touched: true,
-                                  });
-                                }
-                              }}
-                              required
-                              autoComplete="off"
-                              spellCheck={false}
-                              aria-invalid={hasAkError(editAkValidation) || undefined}
-                              aria-describedby={
-                                hasAkError(editAkValidation)
-                                  ? `edit-ak-error-${template.id}`
-                                  : undefined
-                              }
-                              className={`font-mono text-xs h-24 resize-none ${hasAkError(editAkValidation) ? "border-destructive" : ""}`}
-                            />
-                            {renderValidationError(
-                              editAkValidation,
-                              `edit-ak-error-${template.id}`,
-                            )}
+                            >
+                              Edit claims
+                            </Button>
                           </div>
+
+                          {editMode === "build" ? (
+                            <TemplateBuilder
+                              fields={editFields}
+                              onChange={(next) => {
+                                setEditFields(next);
+                                if (editBuilderError) setEditBuilderError(null);
+                              }}
+                              keyPairs={keyPairs}
+                              selectedKeyId={editSelectedKeyId}
+                              onSelectedKeyChange={setEditSelectedKeyId}
+                              algorithm={editAlgorithm}
+                              onAlgorithmChange={setEditAlgorithm}
+                              error={editBuilderError}
+                            />
+                          ) : (
+                            <div className="space-y-2">
+                              <Label htmlFor={`edit-ak-${template.id}`}>Activation Key</Label>
+                              <Textarea
+                                id={`edit-ak-${template.id}`}
+                                value={editingTemplate?.activationKey || ""}
+                                onChange={(e) => {
+                                  setEditingTemplate((prev) =>
+                                    prev ? { ...prev, activationKey: e.target.value } : null,
+                                  );
+                                  if (editAkValidation.touched) {
+                                    setEditAkValidation({
+                                      error: validateActivationKeyFormat(e.target.value),
+                                      touched: true,
+                                    });
+                                  }
+                                }}
+                                onBlur={() => {
+                                  if (editingTemplate?.activationKey.trim()) {
+                                    setEditAkValidation({
+                                      error: validateActivationKeyFormat(
+                                        editingTemplate.activationKey,
+                                      ),
+                                      touched: true,
+                                    });
+                                  }
+                                }}
+                                required
+                                autoComplete="off"
+                                spellCheck={false}
+                                aria-invalid={hasAkError(editAkValidation) || undefined}
+                                aria-describedby={
+                                  hasAkError(editAkValidation)
+                                    ? `edit-ak-error-${template.id}`
+                                    : undefined
+                                }
+                                className={`font-mono text-xs h-24 resize-none ${hasAkError(editAkValidation) ? "border-destructive" : ""}`}
+                              />
+                              {renderValidationError(
+                                editAkValidation,
+                                `edit-ak-error-${template.id}`,
+                              )}
+                            </div>
+                          )}
 
                           <div className="flex items-center justify-between pt-2">
                             <Button
@@ -595,7 +784,7 @@ const Templates = () => {
             <p className="text-sm text-muted-foreground mb-4">
               Create templates for quick access to your activation key configurations.
             </p>
-            <Button onClick={startAdding} variant="outline" className="gap-2">
+            <Button onClick={openNewTemplate} variant="outline" className="gap-2">
               <Plus className="h-4 w-4" aria-hidden="true" />
               Create your first template
             </Button>
